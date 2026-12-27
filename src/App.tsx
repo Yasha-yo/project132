@@ -154,15 +154,22 @@ export default function App() {
       {/* GIANT ANIMATED 3D LIBRARY SPINE BACKGROUND */}
       <GiantAnimatedSpineBackground />
 
-      {/* TOP NAVIGATION BAR — Clean Public Navigation (No Admin or Dev Export Links) */}
-      <header className="sticky top-0 z-40 border-b border-[#F7ECEF]/12 bg-[#381430]/94 shadow-xl">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-8 px-4 sm:h-16 sm:px-8">
-          {/* Zone 1: Clean single-line Brand wordmark */}
+      {/* TOP NAVIGATION BAR — Clean Public Navigation with Brand Logo */}
+      <header className="sticky top-0 z-40 border-b border-[#F7ECEF]/12 bg-[#2B0E24]/95 shadow-xl backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-6 px-4 sm:h-[74px] sm:px-8">
+          {/* Zone 1: Official Brand Logo (2 - лого) */}
           <a
             href="#"
-            className="shrink-0 whitespace-nowrap text-base font-semibold tracking-tight text-[#F7ECEF] sm:text-lg"
+            aria-label="Eli Z. Goetter Neuromuscular"
+            className="group flex shrink-0 items-center gap-2.5"
           >
-            Eli Z. Goetter
+            <div className="h-13 w-24 overflow-hidden rounded-xl border border-[#F7ECEF]/14 bg-[#1E0A16] shadow-md transition-colors group-hover:border-[#F2798F]/45 sm:h-15 sm:w-28">
+              <img
+                src="/assets/aistudio/image_6a249931.png"
+                alt="Eli Z. Goetter — Neuromuscular"
+                className="h-full w-full scale-[1.36] object-contain"
+              />
+            </div>
           </a>
 
           {/* Zone 2: Concise single-line public links */}
@@ -323,43 +330,52 @@ export default function App() {
         />
       </main>
 
-      {/* QUIET PRODUCTION FOOTER — No HTML Export Buttons or Public Admin Links */}
+      {/* QUIET PRODUCTION FOOTER — With Official Brand Logo */}
       <footer className="relative z-10 border-t border-[#F7ECEF]/12 bg-[#1B0717]/94 py-7 text-xs text-[#D4BAC6]">
         <div className="mx-auto max-w-6xl space-y-3.5 px-4 sm:px-8">
-          <div>
-            <p className="font-semibold text-[#F7ECEF]">
-              Eli Z. Goetter &mdash; Personalized Neuromuscular Therapy &amp;
-              Online Posture Assessment
-            </p>
-            <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[#D4BAC6]">
-              <span>{DIRECT_EMAILS[0]}</span>
-              <span aria-hidden="true">&middot;</span>
-              <span>{DIRECT_EMAILS[1]}</span>
-              <span aria-hidden="true">&middot;</span>
-              <button
-                type="button"
-                onClick={() => setClientCabinetOpen(true)}
-                className="underline hover:text-white"
-              >
-                Client Cabinet
-              </button>
-              <span aria-hidden="true">&middot;</span>
-              <button
-                type="button"
-                onClick={() => setPrivacyPolicyOpen(true)}
-                className="underline hover:text-white"
-              >
-                Privacy Policy
-              </button>
-              <span aria-hidden="true">&middot;</span>
-              <button
-                type="button"
-                onClick={() => setCookieSettingsOpen(true)}
-                className="underline hover:text-white"
-              >
-                Cookie Settings
-              </button>
-            </p>
+          <div className="flex flex-col gap-3.5 sm:flex-row sm:items-center">
+            <div className="h-16 w-28 shrink-0 overflow-hidden rounded-xl border border-[#F7ECEF]/14 bg-[#1E0A16] shadow-md">
+              <img
+                src="/assets/aistudio/image_6a249931.png"
+                alt="Eli Z. Goetter — Neuromuscular"
+                className="h-full w-full scale-[1.36] object-contain"
+              />
+            </div>
+            <div>
+              <p className="font-semibold text-[#F7ECEF]">
+                Eli Z. Goetter &mdash; Personalized Neuromuscular Therapy &amp;
+                Online Posture Assessment
+              </p>
+              <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[#D4BAC6]">
+                <span>{DIRECT_EMAILS[0]}</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>{DIRECT_EMAILS[1]}</span>
+                <span aria-hidden="true">&middot;</span>
+                <button
+                  type="button"
+                  onClick={() => setClientCabinetOpen(true)}
+                  className="underline hover:text-white"
+                >
+                  Client Cabinet
+                </button>
+                <span aria-hidden="true">&middot;</span>
+                <button
+                  type="button"
+                  onClick={() => setPrivacyPolicyOpen(true)}
+                  className="underline hover:text-white"
+                >
+                  Privacy Policy
+                </button>
+                <span aria-hidden="true">&middot;</span>
+                <button
+                  type="button"
+                  onClick={() => setCookieSettingsOpen(true)}
+                  className="underline hover:text-white"
+                >
+                  Cookie Settings
+                </button>
+              </p>
+            </div>
           </div>
 
           <p className="leading-relaxed opacity-85">

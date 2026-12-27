@@ -4,11 +4,14 @@ import {
   AlertCircle,
   ArrowLeft,
   BarChart3,
+  Bell,
   Check,
+  ExternalLink,
   Lock,
   LogOut,
   Mail,
   MessageSquare,
+  Phone,
   RefreshCw,
   Send,
   Trash2,
@@ -21,24 +24,34 @@ import {
   getAdminAuthStatus,
   loginAdminWithPassword,
   logoutAdminSession,
+  saveAdminWhatsAppConfig,
   sendAdminClientProgress,
   sendAdminLeadReply,
+  sendAdminWhatsAppTest,
   setupAdminCredentials,
   updateAdminLeadRecord,
   type AdminAuthStatus,
+  type AdminWhatsAppConfig,
   type AnalyticsVisitRecord,
   type CarePhase,
   type ClientProfileSummary,
   type LeadStatus,
   type PortalLeadRecord,
   type PostureProgressSnapshot,
+  type WhatsAppDeliveryLogEntry,
+  type WhatsAppProviderType,
 } from '../firebase';
 
 interface AdminDashboardProps {
   onBackToSite: () => void;
 }
 
-type AdminSection = 'analytics' | 'clients' | 'inquiries' | 'visitors';
+type AdminSection =
+  | 'analytics'
+  | 'clients'
+  | 'inquiries'
+  | 'whatsapp'
+  | 'visitors';
 
 const CONDITION_NAMES: Record<string, string> = {
   hyperkyphosis: 'Thoracic Hyperkyphosis',
@@ -120,36 +133,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Visitor Log Filter
   const [visitEventFilter, setVisitEventFilter] = useState<string>('all');
 
+  // WhatsApp Notification Settings State
+  const [waSavedConfig, setWaSavedConfig] =
+    useState<AdminWhatsAppConfig | null>(null);
+  const [waLogs, setWaLogs] = useState<WhatsAppDeliveryLogEntry[]>([]);
+  const [waEnabled, setWaEnabled] = useState<boolean>(false);
+  const [waProvider, setWaProvider] =
+    useState<WhatsAppProviderType>('callmebot');
+  const [waPhone, setWaPhone] = useState<string>('');
+  const [waNotifyLeads, setWaNotifyLeads] = useState<boolean>(true);
+  const [waNotifyRegs, setWaNotifyRegs] = useState<boolean>(true);
+  const [waCallmebotKey, setWaCallmebotKey] = useState<string>('');
+  const [waGreenHost, setWaGreenHost] = useState<string>(
+    'https://api.green-api.com'
+  );
+  const [waGreenInstance, setWaGreenInstance] = useState<string>('');
+  const [waGreenToken, setWaGreenToken] = useState<string>('');
+  const [waMetaPhoneId, setWaMetaPhoneId] = useState<string>('');
+  const [waMetaToken, setWaMetaToken] = useState<string>('');
+  const [savingWa, setSavingWa] = useState<boolean>(false);
+  const [testingWa, setTestingWa] = useState<boolean>(false);
+  const [waFeedback, setWaFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  const hydrateWhatsAppState = useCallback((cfg?: AdminWhatsAppConfig) => {
+    if (!cfg) return;
+    setWaSavedConfig(cfg);
+    setWaEnabled(cfg.enabled);
+    setWaProvider(cfg.provider);
+    setWaPhone(cfg.recipientPhone);
+    setWaNotifyLeads(cfg.notifyNewLeads);
+    setWaNotifyRegs(cfg.notifyNewRegistrations);
+    setWaGreenHost(cfg.greenApiHost || 'https://api.green-api.com');
+    setWaGreenInstance(cfg.greenIdInstance || '');
+    setWaMetaPhoneId(cfg.metaPhoneNumberId || '');
+  }, []);
+
   useEffect(() => {
     void getAdminAuthStatus().then(setAuthStatus);
   }, []);
 
-  const refreshDashboard = useCallback(async (token: string) => {
-    setLoadingData(true);
-    setActionError(null);
-    try {
-      const payload = await fetchAdminDashboardData(token);
-      setVisits(payload.visits);
-      setLeads(payload.leads);
-      setClients(payload.clients);
-      setProgressByClient(payload.progressByClient);
-      if (payload.clients[0]) {
-        setSelectedClientUid((prev) => prev || payload.clients[0].uid);
+  const refreshDashboard = useCallback(
+    async (token: string) => {
+      setLoadingData(true);
+      setActionError(null);
+      try {
+        const payload = await fetchAdminDashboardData(token);
+        setVisits(payload.visits);
+        setLeads(payload.leads);
+        setClients(payload.clients);
+        setProgressByClient(payload.progressByClient);
+        hydrateWhatsAppState(payload.whatsappConfig);
+        if (payload.whatsappLogs) {
+          setWaLogs(payload.whatsappLogs);
+        }
+        if (payload.clients[0]) {
+          setSelectedClientUid((prev) => prev || payload.clients[0].uid);
+        }
+        if (payload.leads[0]) {
+          setSelectedLeadId((prev) => prev || payload.leads[0].id);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === 'UNAUTHORIZED') {
+          setAdminToken(null);
+          setAuthError('Session expired. Please sign in again.');
+        } else {
+          setActionError('Could not load dashboard metrics.');
+        }
+      } finally {
+        setLoadingData(false);
       }
-      if (payload.leads[0]) {
-        setSelectedLeadId((prev) => prev || payload.leads[0].id);
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message === 'UNAUTHORIZED') {
-        setAdminToken(null);
-        setAuthError('Session expired. Please sign in again.');
-      } else {
-        setActionError('Could not load dashboard metrics.');
-      }
-    } finally {
-      setLoadingData(false);
-    }
-  }, []);
+    },
+    [hydrateWhatsAppState]
+  );
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -380,8 +438,77 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleSaveWhatsAppSettings = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!adminToken) return false;
+    setSavingWa(true);
+    setWaFeedback(null);
+    setActionError(null);
+    try {
+      const saved = await saveAdminWhatsAppConfig(adminToken, {
+        enabled: waEnabled,
+        provider: waProvider,
+        recipientPhone: waPhone,
+        notifyNewLeads: waNotifyLeads,
+        notifyNewRegistrations: waNotifyRegs,
+        callmebotApiKey: waCallmebotKey.trim() || undefined,
+        greenApiHost: waGreenHost.trim(),
+        greenIdInstance: waGreenInstance.trim(),
+        greenApiToken: waGreenToken.trim() || undefined,
+        metaPhoneNumberId: waMetaPhoneId.trim(),
+        metaAccessToken: waMetaToken.trim() || undefined,
+      });
+      hydrateWhatsAppState(saved.whatsappConfig);
+      setWaLogs(saved.whatsappLogs);
+      setWaCallmebotKey('');
+      setWaGreenToken('');
+      setWaMetaToken('');
+      setWaFeedback({
+        ok: true,
+        text: 'WhatsApp notification settings saved on server.',
+      });
+      return true;
+    } catch {
+      setWaFeedback({
+        ok: false,
+        text: 'Could not save WhatsApp settings.',
+      });
+      return false;
+    } finally {
+      setSavingWa(false);
+    }
+  };
+
+  const handleTestWhatsApp = async () => {
+    if (!adminToken) return;
+    setTestingWa(true);
+    setWaFeedback(null);
+    try {
+      const okSave = await handleSaveWhatsAppSettings();
+      if (!okSave) {
+        setTestingWa(false);
+        return;
+      }
+      const res = await sendAdminWhatsAppTest(adminToken);
+      setWaLogs(res.whatsappLogs);
+      setWaFeedback({
+        ok: res.ok,
+        text: res.ok
+          ? `Test message sent! (${res.detail})`
+          : `Delivery failed: ${res.detail}`,
+      });
+    } catch {
+      setWaFeedback({
+        ok: false,
+        text: 'Could not trigger test WhatsApp message.',
+      });
+    } finally {
+      setTestingWa(false);
+    }
+  };
+
   // ---------------------------------------------------------------------------
-  // VIEW 1: LOGIN & PASSWORD AUTH GATE (NO GOOGLE OAUTH)
+  // VIEW 1: LOGIN & PASSWORD AUTH GATE (WITH ADMIN PANEL LOGO 3)
   // ---------------------------------------------------------------------------
   if (!adminToken) {
     const isSetupMode = authStatus !== null && !authStatus.configured;
@@ -397,16 +524,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span>Back to Website</span>
           </button>
 
-          <div className="mt-5 flex items-center gap-2.5">
-            <Lock className="h-5 w-5 text-[#F2798F]" />
-            <h1 className="text-xl font-bold tracking-tight">
+          <div className="mt-5 flex justify-center">
+            <div className="h-32 w-48 overflow-hidden rounded-2xl bg-white shadow-lg">
+              <img
+                src="/assets/aistudio/image_99aa5eea.png"
+                alt="Eli Z. Goetter — Admin Panel"
+                className="h-full w-full scale-[1.34] object-contain"
+              />
+            </div>
+          </div>
+
+          <div className="mt-5 flex items-center gap-2">
+            <Lock className="h-4 w-4 text-[#F2798F]" />
+            <h1 className="text-lg font-bold tracking-tight">
               {isSetupMode
                 ? 'Initialize Administrator Access'
                 : 'Administrator Sign In'}
             </h1>
           </div>
 
-          <p className="mt-1.5 text-xs leading-relaxed text-[#D4BAC6]">
+          <p className="mt-1 text-xs leading-relaxed text-[#D4BAC6]">
             {isSetupMode
               ? 'First-run setup: create a strong administrator login and password to lock access.'
               : 'Enter your administrator credentials to continue.'}
@@ -507,13 +644,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     <div className="min-h-screen bg-[#160712] text-[#F7ECEF] lg:flex">
       {/* Sidebar */}
       <aside className="flex flex-col justify-between border-b border-[#F7ECEF]/12 bg-[#210A1C] p-4 lg:w-64 lg:shrink-0 lg:border-r lg:border-b-0">
-        <div className="space-y-5">
-          <div>
-            <p className="text-base font-bold tracking-tight text-[#F7ECEF]">
-              Eli Z. Goetter
-            </p>
-            <p className="text-xs text-[#D4BAC6]">
-              Practice Admin &middot; {adminUsername}
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <div className="h-24 w-full overflow-hidden rounded-xl bg-white shadow-md">
+              <img
+                src="/assets/aistudio/image_99aa5eea.png"
+                alt="Eli Z. Goetter — Admin Panel"
+                className="h-full w-full scale-[1.35] object-contain"
+              />
+            </div>
+            <p className="px-1 text-xs text-[#D4BAC6]">
+              Signed in as <strong className="text-[#F7ECEF]">{adminUsername}</strong>
             </p>
           </div>
 
@@ -534,6 +675,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   id: 'inquiries',
                   label: `Inquiries (${leads.length})`,
                   icon: MessageSquare,
+                },
+                {
+                  id: 'whatsapp',
+                  label: waSavedConfig?.enabled
+                    ? 'WhatsApp Alerts (Active)'
+                    : 'WhatsApp Alerts',
+                  icon: Bell,
                 },
                 {
                   id: 'visitors',
@@ -593,6 +741,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {section === 'clients' &&
                 'Client Posture Alignment & Progress Sender'}
               {section === 'inquiries' && 'Client Inquiries & Direct Messaging'}
+              {section === 'whatsapp' &&
+                'Instant WhatsApp Alerts for Registrations & Inquiries'}
               {section === 'visitors' && 'Live Visitor & Funnel Session Stream'}
             </h1>
             <p className="text-xs text-[#D4BAC6]">
@@ -782,9 +932,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {filteredClients.length === 0 ? (
                 <div className="rounded-xl border border-[#F7ECEF]/12 bg-[#230B1E] p-5 text-xs text-[#D4BAC6]">
-                  No clients have registered via Google yet. Once a client clicks
-                  “My Cabinet” on the site and signs in with Google, their
-                  profile appears here so you can send alignment progress data.
+                  No clients have registered yet. Once a client creates an
+                  account via Email &amp; Password or Google, their profile
+                  appears here so you can send alignment progress updates.
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -1133,7 +1283,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!activeLead.contactValue.includes('@') &&
+                          activeLead.contactValue.replace(/\D/g, '').length >=
+                            7 && (
+                            <a
+                              href={`https://wa.me/${activeLead.contactValue.replace(
+                                /\D/g,
+                                ''
+                              )}?text=${encodeURIComponent(
+                                `Hello ${activeLead.clientName}, thank you for your posture inquiry.`
+                              )}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-950/50 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:border-emerald-300"
+                            >
+                              <Phone className="h-3.5 w-3.5" />
+                              <span>WhatsApp Client</span>
+                            </a>
+                          )}
                         {activeLead.contactValue.includes('@') && (
                           <a
                             href={`mailto:${activeLead.contactValue}?subject=${encodeURIComponent(
@@ -1285,7 +1453,378 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 4. VISITORS & SESSION LOG */}
+        {/* 4. WHATSAPP INSTANT ALERTS CONFIGURATION & DELIVERY LOG */}
+        {section === 'whatsapp' && (
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+            <form
+              onSubmit={(e) => void handleSaveWhatsAppSettings(e)}
+              className="space-y-4 rounded-xl border border-[#F7ECEF]/14 bg-[#230B1E] p-4 sm:p-6 lg:col-span-7"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F7ECEF]/10 pb-3">
+                <div>
+                  <h2 className="text-base font-bold text-[#F7ECEF]">
+                    Automatic WhatsApp Notifications
+                  </h2>
+                  <p className="text-xs text-[#D4BAC6]">
+                    Receive instant WhatsApp messages on your phone whenever a
+                    client registers or submits an inquiry.
+                  </p>
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[#F7ECEF]/16 bg-[#160612] px-3 py-2 text-xs font-semibold text-[#F7ECEF]">
+                  <input
+                    type="checkbox"
+                    checked={waEnabled}
+                    onChange={(e) => setWaEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-[#D9384A]"
+                  />
+                  <span>{waEnabled ? 'Enabled' : 'Disabled'}</span>
+                </label>
+              </div>
+
+              {/* Event Triggers */}
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3 text-xs text-[#EAD7DF]">
+                  <input
+                    type="checkbox"
+                    checked={waNotifyLeads}
+                    onChange={(e) => setWaNotifyLeads(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#D9384A]"
+                  />
+                  <div>
+                    <p className="font-bold text-[#F7ECEF]">
+                      New Posture Inquiries
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#D4BAC6]">
+                      Direct requests &amp; Guided Pain Profiler submissions.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3 text-xs text-[#EAD7DF]">
+                  <input
+                    type="checkbox"
+                    checked={waNotifyRegs}
+                    onChange={(e) => setWaNotifyRegs(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#D9384A]"
+                  />
+                  <div>
+                    <p className="font-bold text-[#F7ECEF]">
+                      New Client Registrations
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#D4BAC6]">
+                      Email &amp; Password sign-ups and first-time Google logins.
+                    </p>
+                  </div>
+                </label>
+              </div>
+
+              {/* Recipient Phone */}
+              <div>
+                <label className="block text-xs font-semibold text-[#EAD7DF]">
+                  Your WhatsApp Number (with country code)
+                </label>
+                <input
+                  type="text"
+                  maxLength={28}
+                  value={waPhone}
+                  onChange={(e) => setWaPhone(e.target.value)}
+                  placeholder="+79991234567 or +13035550199"
+                  className="mt-1 w-full rounded-xl border border-[#F7ECEF]/18 bg-[#160612] px-3.5 py-2.5 text-sm text-[#F7ECEF] placeholder-[#D4BAC6]/55 focus:border-[#F2798F] focus:outline-none"
+                />
+              </div>
+
+              {/* Provider Selector */}
+              <div>
+                <label className="block text-xs font-semibold text-[#EAD7DF]">
+                  WhatsApp Delivery Gateway
+                </label>
+                <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {(
+                    [
+                      {
+                        id: 'callmebot',
+                        title: 'CallMeBot (Free)',
+                        sub: '30-sec personal bot',
+                      },
+                      {
+                        id: 'green_api',
+                        title: 'Green-API',
+                        sub: 'QR personal WhatsApp',
+                      },
+                      {
+                        id: 'meta_cloud',
+                        title: 'Meta Cloud API',
+                        sub: 'Official Business API',
+                      },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setWaProvider(p.id)}
+                      className={`rounded-xl border p-2.5 text-left text-xs transition-colors ${
+                        waProvider === p.id
+                          ? 'border-[#E63B51] bg-[#36132E] text-white'
+                          : 'border-[#F7ECEF]/14 bg-[#160612] text-[#D4BAC6] hover:text-white'
+                      }`}
+                    >
+                      <p className="font-bold">{p.title}</p>
+                      <p className="mt-0.5 text-[11px] opacity-80">{p.sub}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Provider-Specific Fields */}
+              {waProvider === 'callmebot' && (
+                <div className="space-y-3 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3.5 text-xs">
+                  <div className="space-y-1.5 text-[#D4BAC6]">
+                    <p className="font-bold text-[#F7ECEF]">
+                      How to get your free CallMeBot API Key in 20 seconds:
+                    </p>
+                    <p>
+                      1. Send{' '}
+                      <code className="rounded bg-[#2A0E23] px-1.5 py-0.5 text-[#F2798F]">
+                        I allow callmebot to send me messages
+                      </code>{' '}
+                      on WhatsApp to{' '}
+                      <strong className="text-white">+34 644 71 81 99</strong>{' '}
+                      (or click the quick link below from the phone/PC with your
+                      WhatsApp).
+                    </p>
+                    <a
+                      href="https://wa.me/34644718199?text=I%20allow%20callmebot%20to%20send%20me%20messages"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-semibold text-emerald-300 underline hover:text-emerald-200"
+                    >
+                      <span>Open WhatsApp Activation Chat</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                    <p>
+                      2. Paste the numeric <strong>apikey</strong> returned by
+                      the bot below:
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#EAD7DF]">
+                      CallMeBot API Key{' '}
+                      {waSavedConfig?.hasCallmebotApiKey && (
+                        <span className="font-normal text-emerald-300">
+                          (Saved {waSavedConfig.callmebotApiKeyPreview} — leave
+                          blank to keep)
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={128}
+                      value={waCallmebotKey}
+                      onChange={(e) => setWaCallmebotKey(e.target.value)}
+                      placeholder={
+                        waSavedConfig?.hasCallmebotApiKey
+                          ? 'Saved on server — enter new key to replace'
+                          : 'Paste CallMeBot API key (e.g. 1234567)'
+                      }
+                      className="mt-1 w-full rounded-xl border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 text-xs text-[#F7ECEF] focus:border-[#F2798F] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {waProvider === 'green_api' && (
+                <div className="space-y-3 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3.5 text-xs">
+                  <p className="text-[#D4BAC6]">
+                    Connect your personal WhatsApp via QR code on a free{' '}
+                    <strong className="text-white">Green-API</strong> Developer
+                    instance and paste <code className="text-[#F2798F]">idInstance</code> and{' '}
+                    <code className="text-[#F2798F]">apiTokenInstance</code>.
+                  </p>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#EAD7DF]">
+                        API Host (*.api.green-api.com)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={waGreenHost}
+                        onChange={(e) => setWaGreenHost(e.target.value)}
+                        placeholder="https://api.green-api.com"
+                        className="mt-1 w-full rounded-lg border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 text-xs text-[#F7ECEF]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#EAD7DF]">
+                        idInstance
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={32}
+                        value={waGreenInstance}
+                        onChange={(e) => setWaGreenInstance(e.target.value)}
+                        placeholder="7103123456"
+                        className="mt-1 w-full rounded-lg border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 text-xs text-[#F7ECEF]"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#EAD7DF]">
+                      apiTokenInstance{' '}
+                      {waSavedConfig?.hasGreenApiToken && (
+                        <span className="font-normal text-emerald-300">
+                          (Saved {waSavedConfig.greenApiTokenPreview})
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={128}
+                      value={waGreenToken}
+                      onChange={(e) => setWaGreenToken(e.target.value)}
+                      placeholder={
+                        waSavedConfig?.hasGreenApiToken
+                          ? 'Saved on server — enter new token to replace'
+                          : 'Paste apiTokenInstance'
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 text-xs text-[#F7ECEF]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {waProvider === 'meta_cloud' && (
+                <div className="space-y-3 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3.5 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#EAD7DF]">
+                      Meta WhatsApp Phone Number ID
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={32}
+                      value={waMetaPhoneId}
+                      onChange={(e) => setWaMetaPhoneId(e.target.value)}
+                      placeholder="109876543210123"
+                      className="mt-1 w-full rounded-lg border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 text-xs text-[#F7ECEF]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#EAD7DF]">
+                      Permanent Access Token{' '}
+                      {waSavedConfig?.hasMetaAccessToken && (
+                        <span className="font-normal text-emerald-300">
+                          (Saved {waSavedConfig.metaAccessTokenPreview})
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={512}
+                      value={waMetaToken}
+                      onChange={(e) => setWaMetaToken(e.target.value)}
+                      placeholder={
+                        waSavedConfig?.hasMetaAccessToken
+                          ? 'Saved on server — enter new token to replace'
+                          : 'EAAG...'
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 text-xs text-[#F7ECEF]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {waFeedback && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                    waFeedback.ok
+                      ? 'border-emerald-400/40 bg-emerald-950/45 text-emerald-200'
+                      : 'border-[#FF8A9B]/40 bg-[#4A1228] text-[#FFD5DC]'
+                  }`}
+                >
+                  {waFeedback.text}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="submit"
+                  disabled={savingWa || testingWa}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-[#D9384A] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#c52f40] disabled:opacity-60"
+                >
+                  <Check className="h-4 w-4" />
+                  <span>{savingWa ? 'Saving...' : 'Save Settings'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={savingWa || testingWa}
+                  onClick={() => void handleTestWhatsApp()}
+                  className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-[#F7ECEF]/20 bg-[#160612] px-4 py-2.5 text-xs font-semibold text-[#F7ECEF] hover:border-[#F2798F] disabled:opacity-60"
+                >
+                  <Send className="h-3.5 w-3.5 text-[#F2798F]" />
+                  <span>
+                    {testingWa
+                      ? 'Sending Test...'
+                      : 'Save & Send Test WhatsApp'}
+                  </span>
+                </button>
+              </div>
+            </form>
+
+            {/* Delivery Log */}
+            <div className="rounded-xl border border-[#F7ECEF]/14 bg-[#230B1E] p-4 sm:p-6 lg:col-span-5">
+              <h2 className="text-base font-bold text-[#F7ECEF]">
+                Recent WhatsApp Delivery Log
+              </h2>
+              <p className="mt-0.5 text-xs text-[#D4BAC6]">
+                Last 25 outgoing registration &amp; inquiry alerts
+              </p>
+
+              {waLogs.length === 0 ? (
+                <div className="mt-4 rounded-xl border border-[#F7ECEF]/10 bg-[#160612] p-5 text-xs text-[#D4BAC6]">
+                  No WhatsApp alerts sent yet. Configure your number and click
+                  “Save &amp; Send Test WhatsApp” to verify delivery.
+                </div>
+              ) : (
+                <div className="mt-4 max-h-[440px] space-y-2 overflow-y-auto">
+                  {waLogs.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="rounded-xl border border-[#F7ECEF]/10 bg-[#160612] p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-[#F7ECEF]">
+                          {entry.eventType === 'new_lead' && 'Posture Inquiry'}
+                          {entry.eventType === 'new_registration' &&
+                            'Client Registration'}
+                          {entry.eventType === 'test' && 'Test Alert'}
+                        </span>
+                        <span
+                          className={`font-mono-num text-[11px] font-semibold ${
+                            entry.ok ? 'text-emerald-300' : 'text-[#FF8A9B]'
+                          }`}
+                        >
+                          {entry.ok ? 'SENT' : 'FAILED'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#EAD7DF]">
+                        {entry.detail}
+                      </p>
+                      <p className="mt-1 font-mono-num text-[10px] text-[#D4BAC6]">
+                        {entry.provider} &middot; {entry.recipientMasked} &middot;{' '}
+                        {formatDateTime(entry.createdAtIso)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 5. VISITORS & SESSION LOG */}
         {section === 'visitors' && (
           <div className="space-y-4">
             <div className="flex flex-wrap gap-1.5">

@@ -912,11 +912,43 @@ export async function logoutAdminSession(token: string): Promise<void> {
   }
 }
 
+export type WhatsAppProviderType = 'callmebot' | 'green_api' | 'meta_cloud';
+
+export interface AdminWhatsAppConfig {
+  enabled: boolean;
+  provider: WhatsAppProviderType;
+  recipientPhone: string;
+  notifyNewLeads: boolean;
+  notifyNewRegistrations: boolean;
+  hasCallmebotApiKey: boolean;
+  callmebotApiKeyPreview: string;
+  greenApiHost: string;
+  greenIdInstance: string;
+  hasGreenApiToken: boolean;
+  greenApiTokenPreview: string;
+  metaPhoneNumberId: string;
+  hasMetaAccessToken: boolean;
+  metaAccessTokenPreview: string;
+  updatedAtIso: string;
+}
+
+export interface WhatsAppDeliveryLogEntry {
+  id: string;
+  eventType: 'new_lead' | 'new_registration' | 'test';
+  provider: WhatsAppProviderType;
+  recipientMasked: string;
+  ok: boolean;
+  detail: string;
+  createdAtIso: string;
+}
+
 export interface AdminDashboardPayload {
   visits: AnalyticsVisitRecord[];
   leads: PortalLeadRecord[];
   clients: ClientProfileSummary[];
   progressByClient: Record<string, PostureProgressSnapshot[]>;
+  whatsappConfig?: AdminWhatsAppConfig;
+  whatsappLogs?: WhatsAppDeliveryLogEntry[];
 }
 
 export async function fetchAdminDashboardData(
@@ -932,6 +964,61 @@ export async function fetchAdminDashboardData(
     throw new Error('Failed to load admin analytics.');
   }
   return (await resp.json()) as AdminDashboardPayload;
+}
+
+export async function saveAdminWhatsAppConfig(
+  token: string,
+  input: {
+    enabled: boolean;
+    provider: WhatsAppProviderType;
+    recipientPhone: string;
+    notifyNewLeads: boolean;
+    notifyNewRegistrations: boolean;
+    callmebotApiKey?: string;
+    greenApiHost?: string;
+    greenIdInstance?: string;
+    greenApiToken?: string;
+    metaPhoneNumberId?: string;
+    metaAccessToken?: string;
+  }
+): Promise<{
+  whatsappConfig: AdminWhatsAppConfig;
+  whatsappLogs: WhatsAppDeliveryLogEntry[];
+}> {
+  const resp = await fetch('/api/admin/whatsapp', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(input),
+  });
+  if (!resp.ok) {
+    throw new Error('Failed to save WhatsApp alert settings.');
+  }
+  return (await resp.json()) as {
+    whatsappConfig: AdminWhatsAppConfig;
+    whatsappLogs: WhatsAppDeliveryLogEntry[];
+  };
+}
+
+export async function sendAdminWhatsAppTest(token: string): Promise<{
+  ok: boolean;
+  detail: string;
+  whatsappLogs: WhatsAppDeliveryLogEntry[];
+}> {
+  const resp = await fetch('/api/admin/whatsapp/test', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!resp.ok) {
+    throw new Error('Failed to trigger test WhatsApp message.');
+  }
+  return (await resp.json()) as {
+    ok: boolean;
+    detail: string;
+    whatsappLogs: WhatsAppDeliveryLogEntry[];
+  };
 }
 
 export async function updateAdminLeadRecord(

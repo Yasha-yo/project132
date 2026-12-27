@@ -382,17 +382,24 @@ export const ClientCabinetModal: React.FC<ClientCabinetModalProps> = ({
           >
             {/* Header */}
             <div className="flex items-center justify-between gap-3 border-b border-[#F7ECEF]/12 bg-[#32112B] px-5 py-3.5">
-              <div>
-                <h2 className="text-base font-bold tracking-tight sm:text-lg">
-                  {isSignedIn
-                    ? 'Personal Posture & Alignment Cabinet'
-                    : 'Client Registration & Personal Cabinet'}
-                </h2>
-                <p className="text-xs text-[#D4BAC6]">
-                  {isSignedIn
-                    ? `${activeDisplayName} · ${activeEmail}`
-                    : 'Track your posture alignment scores, daily exercises, and specialist updates'}
-                </p>
+              <div className="flex items-center gap-3">
+                <img
+                  src="/assets/aistudio/image_7c2705ab.png"
+                  alt=""
+                  className="h-9 w-9 shrink-0 rounded-lg border border-[#F7ECEF]/16 bg-[#1E0A16] object-cover"
+                />
+                <div>
+                  <h2 className="text-base font-bold tracking-tight sm:text-lg">
+                    {isSignedIn
+                      ? 'Personal Posture & Alignment Cabinet'
+                      : 'Client Registration & Personal Cabinet'}
+                  </h2>
+                  <p className="text-xs text-[#D4BAC6]">
+                    {isSignedIn
+                      ? `${activeDisplayName} · ${activeEmail}`
+                      : 'Track your posture alignment scores, daily exercises, and specialist updates'}
+                  </p>
+                </div>
               </div>
 
               <div className="flex items-center gap-2">

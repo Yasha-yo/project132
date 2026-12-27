@@ -117,8 +117,55 @@ interface AdminCredentialHash {
   claimedAtIso: string;
 }
 
+export type WhatsAppProviderType = 'callmebot' | 'green_api' | 'meta_cloud';
+
+export interface ServerWhatsAppConfig {
+  enabled: boolean;
+  provider: WhatsAppProviderType;
+  recipientPhone: string;
+  notifyNewLeads: boolean;
+  notifyNewRegistrations: boolean;
+  callmebotApiKey: string;
+  greenApiHost: string;
+  greenIdInstance: string;
+  greenApiToken: string;
+  metaPhoneNumberId: string;
+  metaAccessToken: string;
+  updatedAtIso: string;
+}
+
+export interface PublicWhatsAppConfig {
+  enabled: boolean;
+  provider: WhatsAppProviderType;
+  recipientPhone: string;
+  notifyNewLeads: boolean;
+  notifyNewRegistrations: boolean;
+  hasCallmebotApiKey: boolean;
+  callmebotApiKeyPreview: string;
+  greenApiHost: string;
+  greenIdInstance: string;
+  hasGreenApiToken: boolean;
+  greenApiTokenPreview: string;
+  metaPhoneNumberId: string;
+  hasMetaAccessToken: boolean;
+  metaAccessTokenPreview: string;
+  updatedAtIso: string;
+}
+
+export interface WhatsAppDeliveryLogEntry {
+  id: string;
+  eventType: 'new_lead' | 'new_registration' | 'test';
+  provider: WhatsAppProviderType;
+  recipientMasked: string;
+  ok: boolean;
+  detail: string;
+  createdAtIso: string;
+}
+
 interface PracticeServerStore {
   adminCred: AdminCredentialHash | null;
+  whatsappConfig: ServerWhatsAppConfig | null;
+  whatsappLogs: WhatsAppDeliveryLogEntry[];
   visits: ServerVisitEvent[];
   leads: ServerLead[];
   clients: Record<string, ServerClientAccount>;
@@ -149,6 +196,10 @@ function loadStore(): PracticeServerStore {
       ) as Partial<PracticeServerStore>;
       return {
         adminCred: parsed.adminCred ?? null,
+        whatsappConfig: parsed.whatsappConfig ?? null,
+        whatsappLogs: Array.isArray(parsed.whatsappLogs)
+          ? parsed.whatsappLogs.slice(0, 40)
+          : [],
         visits: Array.isArray(parsed.visits) ? parsed.visits.slice(-1500) : [],
         leads: Array.isArray(parsed.leads) ? parsed.leads.slice(-500) : [],
         clients:
@@ -167,6 +218,8 @@ function loadStore(): PracticeServerStore {
   }
   return {
     adminCred: null,
+    whatsappConfig: null,
+    whatsappLogs: [],
     visits: [],
     leads: [],
     clients: {},
@@ -230,6 +283,382 @@ const VALID_CONDITIONS = new Set([
   'hyperlordosis',
   'cervical_kyphosis',
 ]);
+
+const AREA_READABLE_LABELS: Record<string, string> = {
+  'neck-jaw': 'Neck & Jaw',
+  'uneven-shoulders': 'Shoulders',
+  'upper-back': 'Upper Back',
+  'breath-ribcage': 'Ribs & Breath',
+  'lower-back': 'Lower Back',
+  'hips-pelvis': 'Hips & Pelvis',
+  'knees-thighs': 'Knees',
+  'ankles-gait': 'Ankles & Gait',
+};
+
+// -----------------------------------------------------------------------------
+// Server-Side WhatsApp Notification Engine (Strict Allowlisted HTTPS Gateways)
+// -----------------------------------------------------------------------------
+function maskSecretTail(secret: string): string {
+  if (!secret) return '';
+  if (secret.length <= 4) return '••••';
+  return `••••${secret.slice(-4)}`;
+}
+
+function maskPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (digits.length <= 4) return phone ? '••••' : '—';
+  return `+${digits.slice(0, 2)}•••${digits.slice(-4)}`;
+}
+
+function sanitizeGreenApiOrigin(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  if (!trimmed) return 'https://api.green-api.com';
+  try {
+    const withProto = trimmed.startsWith('http')
+      ? trimmed
+      : `https://${trimmed}`;
+    const parsed = new URL(withProto);
+    if (
+      parsed.protocol === 'https:' &&
+      !parsed.port &&
+      !parsed.username &&
+      !parsed.password &&
+      /^([a-z0-9-]{1,24}\.)?api\.green-api\.com$/i.test(parsed.hostname)
+    ) {
+      return `https://${parsed.hostname.toLowerCase()}`;
+    }
+  } catch {
+    // Fallback to default official host
+  }
+  return 'https://api.green-api.com';
+}
+
+function getEffectiveWhatsAppConfig(): ServerWhatsAppConfig {
+  if (store.whatsappConfig) {
+    return store.whatsappConfig;
+  }
+  const envProv = (process.env.WHATSAPP_PROVIDER || '').trim();
+  const provider: WhatsAppProviderType =
+    envProv === 'green_api' || envProv === 'meta_cloud' ? envProv : 'callmebot';
+  const recipientPhone = clampString(process.env.WHATSAPP_RECIPIENT_PHONE, 28);
+  const callmebotApiKey = clampString(
+    process.env.WHATSAPP_CALLMEBOT_API_KEY,
+    128
+  );
+  const greenApiHost = sanitizeGreenApiOrigin(
+    clampString(process.env.WHATSAPP_GREEN_API_HOST, 120)
+  );
+  const greenIdInstance = clampString(
+    process.env.WHATSAPP_GREEN_ID_INSTANCE,
+    32
+  ).replace(/\D/g, '');
+  const greenApiToken = clampString(
+    process.env.WHATSAPP_GREEN_API_TOKEN,
+    128
+  );
+  const metaPhoneNumberId = clampString(
+    process.env.WHATSAPP_META_PHONE_NUMBER_ID,
+    32
+  ).replace(/\D/g, '');
+  const metaAccessToken = clampString(
+    process.env.WHATSAPP_META_ACCESS_TOKEN,
+    512
+  );
+
+  const hasAnyEnvCred = Boolean(
+    recipientPhone &&
+      (callmebotApiKey ||
+        (greenIdInstance && greenApiToken) ||
+        (metaPhoneNumberId && metaAccessToken))
+  );
+
+  return {
+    enabled: hasAnyEnvCred,
+    provider,
+    recipientPhone,
+    notifyNewLeads: true,
+    notifyNewRegistrations: true,
+    callmebotApiKey,
+    greenApiHost,
+    greenIdInstance,
+    greenApiToken,
+    metaPhoneNumberId,
+    metaAccessToken,
+    updatedAtIso: '',
+  };
+}
+
+function toPublicWhatsAppConfig(
+  cfg: ServerWhatsAppConfig
+): PublicWhatsAppConfig {
+  return {
+    enabled: cfg.enabled,
+    provider: cfg.provider,
+    recipientPhone: cfg.recipientPhone,
+    notifyNewLeads: cfg.notifyNewLeads,
+    notifyNewRegistrations: cfg.notifyNewRegistrations,
+    hasCallmebotApiKey: Boolean(cfg.callmebotApiKey),
+    callmebotApiKeyPreview: maskSecretTail(cfg.callmebotApiKey),
+    greenApiHost: cfg.greenApiHost || 'https://api.green-api.com',
+    greenIdInstance: cfg.greenIdInstance,
+    hasGreenApiToken: Boolean(cfg.greenApiToken),
+    greenApiTokenPreview: maskSecretTail(cfg.greenApiToken),
+    metaPhoneNumberId: cfg.metaPhoneNumberId,
+    hasMetaAccessToken: Boolean(cfg.metaAccessToken),
+    metaAccessTokenPreview: maskSecretTail(cfg.metaAccessToken),
+    updatedAtIso: cfg.updatedAtIso,
+  };
+}
+
+function recordWhatsAppDeliveryLog(
+  entry: Omit<WhatsAppDeliveryLogEntry, 'id' | 'createdAtIso'>
+): WhatsAppDeliveryLogEntry {
+  const full: WhatsAppDeliveryLogEntry = {
+    ...entry,
+    id: `wa_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+    createdAtIso: new Date().toISOString(),
+  };
+  store.whatsappLogs = [full, ...store.whatsappLogs].slice(0, 40);
+  saveStore();
+  return full;
+}
+
+async function sendWhatsAppMessageDirect(
+  cfg: ServerWhatsAppConfig,
+  eventType: WhatsAppDeliveryLogEntry['eventType'],
+  messageText: string
+): Promise<{ ok: boolean; detail: string }> {
+  const digits = cfg.recipientPhone.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 18) {
+    const res = {
+      ok: false,
+      detail: 'Enter a valid WhatsApp recipient phone number with country code.',
+    };
+    recordWhatsAppDeliveryLog({
+      eventType,
+      provider: cfg.provider,
+      recipientMasked: maskPhone(cfg.recipientPhone),
+      ...res,
+    });
+    return res;
+  }
+
+  try {
+    if (cfg.provider === 'callmebot') {
+      if (!cfg.callmebotApiKey) {
+        const res = { ok: false, detail: 'CallMeBot API key is missing.' };
+        recordWhatsAppDeliveryLog({
+          eventType,
+          provider: cfg.provider,
+          recipientMasked: maskPhone(digits),
+          ...res,
+        });
+        return res;
+      }
+      const url = new URL('https://api.callmebot.com/whatsapp.php');
+      url.searchParams.set('phone', `+${digits}`);
+      url.searchParams.set('text', messageText.slice(0, 1500));
+      url.searchParams.set('apikey', cfg.callmebotApiKey);
+
+      const resp = await fetch(url.toString(), {
+        method: 'GET',
+        signal: AbortSignal.timeout(12_000),
+      });
+      const bodyText = clampString(await resp.text(), 220);
+      const lower = bodyText.toLowerCase();
+      const failedInBody =
+        lower.includes('apikey is invalid') ||
+        lower.includes('error') ||
+        !resp.ok;
+      const res = failedInBody
+        ? {
+            ok: false,
+            detail:
+              bodyText.replace(/<[^>]+>/g, ' ').trim() ||
+              `Gateway HTTP ${resp.status}`,
+          }
+        : { ok: true, detail: 'Delivered via CallMeBot' };
+
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: maskPhone(digits),
+        ...res,
+      });
+      return res;
+    }
+
+    if (cfg.provider === 'green_api') {
+      const idInst = cfg.greenIdInstance.replace(/\D/g, '');
+      const tok = cfg.greenApiToken.trim();
+      if (
+        !/^[0-9]{4,20}$/.test(idInst) ||
+        !/^[a-zA-Z0-9_-]{12,128}$/.test(tok)
+      ) {
+        const res = {
+          ok: false,
+          detail: 'Valid Green-API idInstance and apiTokenInstance required.',
+        };
+        recordWhatsAppDeliveryLog({
+          eventType,
+          provider: cfg.provider,
+          recipientMasked: maskPhone(digits),
+          ...res,
+        });
+        return res;
+      }
+      const safeOrigin = sanitizeGreenApiOrigin(cfg.greenApiHost);
+      const endpoint = `${safeOrigin}/waInstance${idInst}/sendMessage/${tok}`;
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chatId: `${digits}@c.us`,
+          message: messageText.slice(0, 2000),
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!resp.ok) {
+        const errText = clampString(await resp.text(), 180);
+        const res = {
+          ok: false,
+          detail: `Green-API HTTP ${resp.status}: ${errText || 'Check instance status'}`,
+        };
+        recordWhatsAppDeliveryLog({
+          eventType,
+          provider: cfg.provider,
+          recipientMasked: maskPhone(digits),
+          ...res,
+        });
+        return res;
+      }
+      const res = { ok: true, detail: 'Delivered via Green-API' };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: maskPhone(digits),
+        ...res,
+      });
+      return res;
+    }
+
+    // meta_cloud
+    const phoneId = cfg.metaPhoneNumberId.replace(/\D/g, '');
+    const metaTok = cfg.metaAccessToken.trim();
+    if (!/^[0-9]{5,32}$/.test(phoneId) || metaTok.length < 16) {
+      const res = {
+        ok: false,
+        detail: 'Valid Meta Phone Number ID and Access Token required.',
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: maskPhone(digits),
+        ...res,
+      });
+      return res;
+    }
+    const endpoint = `https://graph.facebook.com/v21.0/${phoneId}/messages`;
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${metaTok}`,
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: digits,
+        type: 'text',
+        text: { body: messageText.slice(0, 2000) },
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!resp.ok) {
+      const errText = clampString(await resp.text(), 180);
+      const res = {
+        ok: false,
+        detail: `Meta Cloud API HTTP ${resp.status}: ${errText}`,
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: maskPhone(digits),
+        ...res,
+      });
+      return res;
+    }
+    const res = { ok: true, detail: 'Delivered via Meta WhatsApp Cloud API' };
+    recordWhatsAppDeliveryLog({
+      eventType,
+      provider: cfg.provider,
+      recipientMasked: maskPhone(digits),
+      ...res,
+    });
+    return res;
+  } catch (err) {
+    const res = {
+      ok: false,
+      detail:
+        err instanceof Error
+          ? clampString(err.message, 160)
+          : 'Network error reaching WhatsApp gateway.',
+    };
+    recordWhatsAppDeliveryLog({
+      eventType,
+      provider: cfg.provider,
+      recipientMasked: maskPhone(digits),
+      ...res,
+    });
+    return res;
+  }
+}
+
+function formatLeadWhatsAppAlert(lead: ServerLead): string {
+  const readableAreas = lead.areas
+    .map((a) => AREA_READABLE_LABELS[a] || a)
+    .join(', ');
+  const lines = [
+    '🔔 *New Posture Inquiry — Eli Z. Goetter*',
+    `👤 Name: ${lead.clientName}`,
+    `📞 Contact: ${lead.contactValue}`,
+    `📍 Areas: ${readableAreas}`,
+    `🌐 Format: ${lead.format} (${
+      lead.pathType === 'guided' ? 'Guided Pain Check' : 'Direct Request'
+    })`,
+  ];
+  if (lead.pathType === 'guided' && lead.painType !== 'unspecified') {
+    lines.push(
+      `🩺 Profile: ${lead.painType} · ${lead.painTrigger} · ${lead.painDuration}`
+    );
+  }
+  if (lead.clientNote) {
+    lines.push(`📝 Note: ${lead.clientNote.slice(0, 350)}`);
+  }
+  return lines.join('\n');
+}
+
+function formatRegistrationWhatsAppAlert(
+  profile: PublicClientProfile,
+  authMethod: 'Email & Password' | 'Google Account'
+): string {
+  return [
+    '✅ *New Client Registered — Eli Z. Goetter*',
+    `👤 Name: ${profile.displayName}`,
+    `✉️ Email: ${profile.email}`,
+    `🔐 Sign-In: ${authMethod}`,
+  ].join('\n');
+}
+
+async function notifyWhatsAppIfEnabled(
+  eventType: 'new_lead' | 'new_registration',
+  messageText: string
+): Promise<void> {
+  const cfg = getEffectiveWhatsAppConfig();
+  if (!cfg.enabled) return;
+  if (eventType === 'new_lead' && !cfg.notifyNewLeads) return;
+  if (eventType === 'new_registration' && !cfg.notifyNewRegistrations) return;
+  await sendWhatsAppMessageDirect(cfg, eventType, messageText);
+}
 
 function safeEqualStrings(a: string, b: string): boolean {
   const digestA = crypto.createHash('sha256').update(a, 'utf-8').digest();
@@ -694,10 +1123,16 @@ async function startServer() {
     seedBaselineProgressIfMissing(uid, displayName);
     saveStore();
 
+    const publicProfile = toPublicClientProfile(newClient);
+    void notifyWhatsAppIfEnabled(
+      'new_registration',
+      formatRegistrationWhatsAppAlert(publicProfile, 'Email & Password')
+    );
+
     const token = issueClientSession(uid, email, displayName);
     res.json({
       token,
-      profile: toPublicClientProfile(newClient),
+      profile: publicProfile,
     });
   });
 
@@ -900,6 +1335,7 @@ async function startServer() {
     store.leads.unshift(lead);
     if (store.leads.length > 500) store.leads.length = 500;
     saveStore();
+    void notifyWhatsAppIfEnabled('new_lead', formatLeadWhatsAppAlert(lead));
     res.json({ id: lead.id });
   });
 
@@ -910,6 +1346,7 @@ async function startServer() {
 
     const nowIso = new Date().toISOString();
     const existing = store.clients[client.uid];
+    const isNewGoogleRegistration = !existing;
     const primaryConcernRaw = clampString(req.body?.primaryConcern, 64);
     const primaryConcern =
       (VALID_AREAS.has(primaryConcernRaw) && primaryConcernRaw !== 'none'
@@ -943,6 +1380,14 @@ async function startServer() {
       store.clients[client.uid].displayName
     );
     saveStore();
+
+    const syncedPublicProfile = toPublicClientProfile(store.clients[client.uid]);
+    if (isNewGoogleRegistration) {
+      void notifyWhatsAppIfEnabled(
+        'new_registration',
+        formatRegistrationWhatsAppAlert(syncedPublicProfile, 'Google Account')
+      );
+    }
 
     const ownLeads = store.leads.filter(
       (l) =>
@@ -1078,7 +1523,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // 6. Protected Admin CRM, Visit Analytics & Posture Progress Sender Endpoints
+  // 6. Protected Admin CRM, Visit Analytics, WhatsApp Alerts & Posture Progress Sender Endpoints
   app.get('/api/admin/dashboard', requireAdminAuth, (_req, res) => {
     const clientList = Object.values(store.clients)
       .map(toPublicClientProfile)
@@ -1088,6 +1533,88 @@ async function startServer() {
       leads: store.leads,
       clients: clientList,
       progressByClient: store.progressByClient,
+      whatsappConfig: toPublicWhatsAppConfig(getEffectiveWhatsAppConfig()),
+      whatsappLogs: store.whatsappLogs.slice(0, 25),
+    });
+  });
+
+  app.put('/api/admin/whatsapp', requireAdminAuth, (req, res) => {
+    const current = getEffectiveWhatsAppConfig();
+    const rawProvider = clampString(req.body?.provider, 24);
+    const provider: WhatsAppProviderType =
+      rawProvider === 'green_api' || rawProvider === 'meta_cloud'
+        ? rawProvider
+        : 'callmebot';
+
+    const recipientPhone = clampString(req.body?.recipientPhone, 28);
+    const enabled = Boolean(req.body?.enabled);
+    const notifyNewLeads = req.body?.notifyNewLeads !== false;
+    const notifyNewRegistrations = req.body?.notifyNewRegistrations !== false;
+
+    const nextCallmebotKey =
+      typeof req.body?.callmebotApiKey === 'string' &&
+      req.body.callmebotApiKey.trim().length > 0
+        ? clampString(req.body.callmebotApiKey, 128)
+        : current.callmebotApiKey;
+
+    const nextGreenHost = sanitizeGreenApiOrigin(
+      typeof req.body?.greenApiHost === 'string'
+        ? req.body.greenApiHost
+        : current.greenApiHost
+    );
+    const nextGreenInstance =
+      typeof req.body?.greenIdInstance === 'string'
+        ? clampString(req.body.greenIdInstance, 32).replace(/\D/g, '')
+        : current.greenIdInstance;
+    const nextGreenToken =
+      typeof req.body?.greenApiToken === 'string' &&
+      req.body.greenApiToken.trim().length > 0
+        ? clampString(req.body.greenApiToken, 128)
+        : current.greenApiToken;
+
+    const nextMetaPhoneId =
+      typeof req.body?.metaPhoneNumberId === 'string'
+        ? clampString(req.body.metaPhoneNumberId, 32).replace(/\D/g, '')
+        : current.metaPhoneNumberId;
+    const nextMetaToken =
+      typeof req.body?.metaAccessToken === 'string' &&
+      req.body.metaAccessToken.trim().length > 0
+        ? clampString(req.body.metaAccessToken, 512)
+        : current.metaAccessToken;
+
+    store.whatsappConfig = {
+      enabled,
+      provider,
+      recipientPhone,
+      notifyNewLeads,
+      notifyNewRegistrations,
+      callmebotApiKey: nextCallmebotKey,
+      greenApiHost: nextGreenHost,
+      greenIdInstance: nextGreenInstance,
+      greenApiToken: nextGreenToken,
+      metaPhoneNumberId: nextMetaPhoneId,
+      metaAccessToken: nextMetaToken,
+      updatedAtIso: new Date().toISOString(),
+    };
+    saveStore();
+
+    res.json({
+      whatsappConfig: toPublicWhatsAppConfig(store.whatsappConfig),
+      whatsappLogs: store.whatsappLogs.slice(0, 25),
+    });
+  });
+
+  app.post('/api/admin/whatsapp/test', requireAdminAuth, async (_req, res) => {
+    const cfg = getEffectiveWhatsAppConfig();
+    const testText = [
+      '✅ *Eli Z. Goetter — WhatsApp Alerts Connected*',
+      'New client registrations and posture inquiries will arrive here automatically.',
+    ].join('\n');
+    const result = await sendWhatsAppMessageDirect(cfg, 'test', testText);
+    res.json({
+      ok: result.ok,
+      detail: result.detail,
+      whatsappLogs: store.whatsappLogs.slice(0, 25),
     });
   });
 
