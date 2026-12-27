@@ -5,6 +5,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import makeWASocket, {
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+  type WASocket,
+} from '@whiskeysockets/baileys';
+import QRCode from 'qrcode';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -117,7 +124,11 @@ interface AdminCredentialHash {
   claimedAtIso: string;
 }
 
-export type WhatsAppProviderType = 'callmebot' | 'green_api' | 'meta_cloud';
+export type WhatsAppProviderType =
+  | 'self_hosted_bot'
+  | 'telegram_bot'
+  | 'green_api'
+  | 'meta_cloud';
 
 export interface ServerWhatsAppConfig {
   enabled: boolean;
@@ -125,7 +136,8 @@ export interface ServerWhatsAppConfig {
   recipientPhone: string;
   notifyNewLeads: boolean;
   notifyNewRegistrations: boolean;
-  callmebotApiKey: string;
+  telegramBotToken: string;
+  telegramChatId: string;
   greenApiHost: string;
   greenIdInstance: string;
   greenApiToken: string;
@@ -140,8 +152,9 @@ export interface PublicWhatsAppConfig {
   recipientPhone: string;
   notifyNewLeads: boolean;
   notifyNewRegistrations: boolean;
-  hasCallmebotApiKey: boolean;
-  callmebotApiKeyPreview: string;
+  hasTelegramBotToken: boolean;
+  telegramBotTokenPreview: string;
+  telegramChatId: string;
   greenApiHost: string;
   greenIdInstance: string;
   hasGreenApiToken: boolean;
@@ -150,6 +163,15 @@ export interface PublicWhatsAppConfig {
   hasMetaAccessToken: boolean;
   metaAccessTokenPreview: string;
   updatedAtIso: string;
+}
+
+export interface EmbeddedWhatsAppBotStatus {
+  state: 'disconnected' | 'connecting' | 'qr_ready' | 'connected';
+  connectedPhone: string;
+  qrText: string;
+  qrDataUrl: string;
+  pairingCode: string;
+  lastError: string;
 }
 
 export interface WhatsAppDeliveryLogEntry {
@@ -296,8 +318,236 @@ const AREA_READABLE_LABELS: Record<string, string> = {
 };
 
 // -----------------------------------------------------------------------------
-// Server-Side WhatsApp Notification Engine (Strict Allowlisted HTTPS Gateways)
+// Embedded Self-Hosted WhatsApp Bot (Baileys WebSocket) + Telegram Bot + Gateways
 // -----------------------------------------------------------------------------
+const WA_BOT_AUTH_DIR = path.join(STORE_DIR, 'wa_bot_auth');
+
+type BaileysLogger = NonNullable<Parameters<typeof makeWASocket>[0]['logger']>;
+
+const silentBaileysLogger: BaileysLogger = {
+  level: 'silent',
+  child: () => silentBaileysLogger,
+  trace: () => {},
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+let waBotSocket: WASocket | null = null;
+let waBotStarting = false;
+let waBotShouldReconnect = false;
+let waBotReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let waBotState: EmbeddedWhatsAppBotStatus['state'] = 'disconnected';
+let waBotConnectedPhone = '';
+let waBotQrText = '';
+let waBotQrDataUrl = '';
+let waBotPairingCode = '';
+let waBotLastError = '';
+
+function getEmbeddedWhatsAppBotStatus(): EmbeddedWhatsAppBotStatus {
+  return {
+    state: waBotState,
+    connectedPhone: waBotConnectedPhone,
+    qrText: waBotQrText,
+    qrDataUrl: waBotQrDataUrl,
+    pairingCode: waBotPairingCode,
+    lastError: waBotLastError,
+  };
+}
+
+function clearWaBotAuthFiles(): void {
+  try {
+    if (fs.existsSync(WA_BOT_AUTH_DIR)) {
+      fs.rmSync(WA_BOT_AUTH_DIR, { recursive: true, force: true });
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+async function stopEmbeddedWhatsAppBot(wipeAuth: boolean): Promise<void> {
+  waBotShouldReconnect = false;
+  if (waBotReconnectTimer) {
+    clearTimeout(waBotReconnectTimer);
+    waBotReconnectTimer = null;
+  }
+  const current = waBotSocket;
+  waBotSocket = null;
+  if (current) {
+    try {
+      if (wipeAuth && waBotState === 'connected') {
+        await current.logout();
+      } else {
+        current.end(undefined);
+      }
+    } catch {
+      try {
+        current.end(undefined);
+      } catch {
+        // Ignore socket teardown error
+      }
+    }
+  }
+  if (wipeAuth) {
+    clearWaBotAuthFiles();
+  }
+  waBotState = 'disconnected';
+  waBotConnectedPhone = '';
+  waBotQrText = '';
+  waBotQrDataUrl = '';
+  waBotPairingCode = '';
+}
+
+async function startEmbeddedWhatsAppBot(freshReset = false): Promise<void> {
+  if (waBotStarting) return;
+  if (!freshReset && waBotSocket && waBotState === 'connected') return;
+
+  waBotStarting = true;
+  try {
+    if (freshReset) {
+      await stopEmbeddedWhatsAppBot(true);
+    } else if (waBotSocket) {
+      try {
+        waBotSocket.end(undefined);
+      } catch {
+        // Ignore
+      }
+      waBotSocket = null;
+    }
+
+    if (!fs.existsSync(WA_BOT_AUTH_DIR)) {
+      fs.mkdirSync(WA_BOT_AUTH_DIR, { recursive: true, mode: 0o700 });
+    }
+
+    waBotShouldReconnect = true;
+    waBotState = 'connecting';
+    waBotLastError = '';
+
+    const { state, saveCreds } = await useMultiFileAuthState(WA_BOT_AUTH_DIR);
+    let version: [number, number, number] = [2, 3000, 1019707846];
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      if (latest?.version) {
+        version = latest.version;
+      }
+    } catch {
+      // Fallback version works offline
+    }
+
+    const sock = makeWASocket({
+      version,
+      auth: state,
+      logger: silentBaileysLogger,
+      browser: ['Ubuntu', 'Chrome', '128.0.0'],
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
+    });
+
+    waBotSocket = sock;
+
+    sock.ev.on('creds.update', () => {
+      void saveCreds();
+    });
+
+    sock.ev.on('connection.update', (update) => {
+      if (waBotSocket !== sock) return;
+
+      if (update.qr) {
+        waBotQrText = update.qr;
+        waBotState = 'qr_ready';
+        void QRCode.toDataURL(update.qr, {
+          width: 264,
+          margin: 2,
+          color: { dark: '#180814', light: '#FFFFFF' },
+        })
+          .then((url) => {
+            if (waBotSocket === sock) {
+              waBotQrDataUrl = url;
+            }
+          })
+          .catch(() => {
+            // Ignore QR render failure
+          });
+      }
+
+      if (update.connection === 'open') {
+        waBotQrText = '';
+        waBotQrDataUrl = '';
+        waBotPairingCode = '';
+        waBotLastError = '';
+        const rawJid = sock.user?.id || '';
+        const phoneDigits = rawJid.split(':')[0]?.split('@')[0] || '';
+        waBotConnectedPhone = phoneDigits;
+        waBotState = 'connected';
+
+        // Auto-populate recipient phone with owner's own linked WhatsApp if empty
+        const cfg = getEffectiveWhatsAppConfig();
+        if (!cfg.recipientPhone && phoneDigits) {
+          store.whatsappConfig = {
+            ...cfg,
+            enabled: true,
+            provider: 'self_hosted_bot',
+            recipientPhone: `+${phoneDigits}`,
+            updatedAtIso: new Date().toISOString(),
+          };
+          saveStore();
+        }
+      }
+
+      if (update.connection === 'close') {
+        const errObj = update.lastDisconnect?.error as
+          | { output?: { statusCode?: number }; message?: string }
+          | undefined;
+        const code = errObj?.output?.statusCode;
+
+        if (
+          code === DisconnectReason.loggedOut ||
+          code === DisconnectReason.multideviceMismatch
+        ) {
+          clearWaBotAuthFiles();
+          waBotSocket = null;
+          waBotShouldReconnect = false;
+          waBotState = 'disconnected';
+          waBotConnectedPhone = '';
+          waBotQrText = '';
+          waBotQrDataUrl = '';
+          waBotPairingCode = '';
+          waBotLastError =
+            'Device was unlinked from WhatsApp. Click Start Bot to pair again.';
+          return;
+        }
+
+        if (waBotShouldReconnect) {
+          const delayMs = code === DisconnectReason.restartRequired ? 700 : 3500;
+          if (waBotReconnectTimer) clearTimeout(waBotReconnectTimer);
+          waBotReconnectTimer = setTimeout(() => {
+            void startEmbeddedWhatsAppBot(false);
+          }, delayMs);
+        } else {
+          waBotState = 'disconnected';
+        }
+      }
+    });
+  } catch (err) {
+    waBotState = 'disconnected';
+    waBotLastError =
+      err instanceof Error
+        ? clampString(err.message, 160)
+        : 'Could not initialize WhatsApp bot socket.';
+  } finally {
+    waBotStarting = false;
+  }
+}
+
+// Auto-resume saved WhatsApp bot session on server boot if credentials exist
+if (fs.existsSync(path.join(WA_BOT_AUTH_DIR, 'creds.json'))) {
+  setTimeout(() => {
+    void startEmbeddedWhatsAppBot(false);
+  }, 1200);
+}
+
 function maskSecretTail(secret: string): string {
   if (!secret) return '';
   if (secret.length <= 4) return '••••';
@@ -333,18 +583,36 @@ function sanitizeGreenApiOrigin(rawHost: string): string {
   return 'https://api.green-api.com';
 }
 
+const TELEGRAM_TOKEN_RE = /^[0-9]{6,16}:[a-zA-Z0-9_-]{25,64}$/;
+const TELEGRAM_CHAT_ID_RE = /^-?[0-9]{4,20}$/;
+
 function getEffectiveWhatsAppConfig(): ServerWhatsAppConfig {
   if (store.whatsappConfig) {
-    return store.whatsappConfig;
+    // Migrate any old 'callmebot' stored value to 'self_hosted_bot'
+    const rawProv = store.whatsappConfig.provider as string;
+    const migratedProv: WhatsAppProviderType =
+      rawProv === 'telegram_bot' ||
+      rawProv === 'green_api' ||
+      rawProv === 'meta_cloud'
+        ? (rawProv as WhatsAppProviderType)
+        : 'self_hosted_bot';
+    return {
+      ...store.whatsappConfig,
+      provider: migratedProv,
+      telegramBotToken: store.whatsappConfig.telegramBotToken || '',
+      telegramChatId: store.whatsappConfig.telegramChatId || '',
+    };
   }
   const envProv = (process.env.WHATSAPP_PROVIDER || '').trim();
   const provider: WhatsAppProviderType =
-    envProv === 'green_api' || envProv === 'meta_cloud' ? envProv : 'callmebot';
+    envProv === 'telegram_bot' ||
+    envProv === 'green_api' ||
+    envProv === 'meta_cloud'
+      ? envProv
+      : 'self_hosted_bot';
   const recipientPhone = clampString(process.env.WHATSAPP_RECIPIENT_PHONE, 28);
-  const callmebotApiKey = clampString(
-    process.env.WHATSAPP_CALLMEBOT_API_KEY,
-    128
-  );
+  const telegramBotToken = clampString(process.env.TELEGRAM_BOT_TOKEN, 128);
+  const telegramChatId = clampString(process.env.TELEGRAM_CHAT_ID, 32);
   const greenApiHost = sanitizeGreenApiOrigin(
     clampString(process.env.WHATSAPP_GREEN_API_HOST, 120)
   );
@@ -366,10 +634,10 @@ function getEffectiveWhatsAppConfig(): ServerWhatsAppConfig {
   );
 
   const hasAnyEnvCred = Boolean(
-    recipientPhone &&
-      (callmebotApiKey ||
-        (greenIdInstance && greenApiToken) ||
-        (metaPhoneNumberId && metaAccessToken))
+    (telegramBotToken && telegramChatId) ||
+      (recipientPhone &&
+        ((greenIdInstance && greenApiToken) ||
+          (metaPhoneNumberId && metaAccessToken)))
   );
 
   return {
@@ -378,7 +646,8 @@ function getEffectiveWhatsAppConfig(): ServerWhatsAppConfig {
     recipientPhone,
     notifyNewLeads: true,
     notifyNewRegistrations: true,
-    callmebotApiKey,
+    telegramBotToken,
+    telegramChatId,
     greenApiHost,
     greenIdInstance,
     greenApiToken,
@@ -397,8 +666,9 @@ function toPublicWhatsAppConfig(
     recipientPhone: cfg.recipientPhone,
     notifyNewLeads: cfg.notifyNewLeads,
     notifyNewRegistrations: cfg.notifyNewRegistrations,
-    hasCallmebotApiKey: Boolean(cfg.callmebotApiKey),
-    callmebotApiKeyPreview: maskSecretTail(cfg.callmebotApiKey),
+    hasTelegramBotToken: Boolean(cfg.telegramBotToken),
+    telegramBotTokenPreview: maskSecretTail(cfg.telegramBotToken),
+    telegramChatId: cfg.telegramChatId,
     greenApiHost: cfg.greenApiHost || 'https://api.green-api.com',
     greenIdInstance: cfg.greenIdInstance,
     hasGreenApiToken: Boolean(cfg.greenApiToken),
@@ -428,6 +698,160 @@ async function sendWhatsAppMessageDirect(
   eventType: WhatsAppDeliveryLogEntry['eventType'],
   messageText: string
 ): Promise<{ ok: boolean; detail: string }> {
+  // 1. Embedded Self-Hosted WhatsApp Bot (runs directly on VPS via Baileys)
+  if (cfg.provider === 'self_hosted_bot') {
+    if (!waBotSocket || waBotState !== 'connected') {
+      const res = {
+        ok: false,
+        detail:
+          'WhatsApp Bot is not paired yet. Click "Start Bot & Generate QR" and scan it in WhatsApp -> Linked Devices.',
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: maskPhone(cfg.recipientPhone || waBotConnectedPhone),
+        ...res,
+      });
+      return res;
+    }
+
+    const digits = (cfg.recipientPhone || waBotConnectedPhone).replace(
+      /\D/g,
+      ''
+    );
+    if (digits.length < 7 || digits.length > 18) {
+      const res = {
+        ok: false,
+        detail: 'Enter recipient WhatsApp number with country code (e.g. +7999...).',
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: '—',
+        ...res,
+      });
+      return res;
+    }
+
+    try {
+      let targetJid = `${digits}@s.whatsapp.net`;
+      if (digits === waBotConnectedPhone && waBotSocket.user?.id) {
+        targetJid = waBotSocket.user.id.replace(/:\d+@/, '@');
+      } else {
+        const lookup = await waBotSocket.onWhatsApp(digits);
+        if (lookup?.[0]?.exists && lookup[0].jid) {
+          targetJid = lookup[0].jid;
+        }
+      }
+
+      await waBotSocket.sendMessage(targetJid, {
+        text: messageText.slice(0, 2500),
+      });
+
+      const res = {
+        ok: true,
+        detail: 'Delivered directly via Self-Hosted WhatsApp Bot',
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: maskPhone(digits),
+        ...res,
+      });
+      return res;
+    } catch (err) {
+      const res = {
+        ok: false,
+        detail:
+          err instanceof Error
+            ? clampString(err.message, 160)
+            : 'Failed to send message via WhatsApp Bot.',
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: maskPhone(digits),
+        ...res,
+      });
+      return res;
+    }
+  }
+
+  // 2. Official Telegram Bot (@BotFather)
+  if (cfg.provider === 'telegram_bot') {
+    const tok = cfg.telegramBotToken.trim();
+    const chatId = cfg.telegramChatId.trim();
+    if (!TELEGRAM_TOKEN_RE.test(tok) || !TELEGRAM_CHAT_ID_RE.test(chatId)) {
+      const res = {
+        ok: false,
+        detail:
+          'Enter a valid Telegram Bot Token (from @BotFather) and numeric Chat ID.',
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: chatId || '—',
+        ...res,
+      });
+      return res;
+    }
+
+    try {
+      const resp = await fetch(
+        `https://api.telegram.org/bot${tok}/sendMessage`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: messageText.replace(/\*/g, '').slice(0, 3500),
+          }),
+          signal: AbortSignal.timeout(12_000),
+        }
+      );
+      if (!resp.ok) {
+        const errJson = (await resp.json().catch(() => ({}))) as {
+          description?: string;
+        };
+        const res = {
+          ok: false,
+          detail: `Telegram API: ${errJson.description || `HTTP ${resp.status}`}`,
+        };
+        recordWhatsAppDeliveryLog({
+          eventType,
+          provider: cfg.provider,
+          recipientMasked: `tg:${chatId}`,
+          ...res,
+        });
+        return res;
+      }
+      const res = { ok: true, detail: 'Delivered via Telegram Bot' };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: `tg:${chatId}`,
+        ...res,
+      });
+      return res;
+    } catch (err) {
+      const res = {
+        ok: false,
+        detail:
+          err instanceof Error
+            ? clampString(err.message, 160)
+            : 'Network error reaching api.telegram.org.',
+      };
+      recordWhatsAppDeliveryLog({
+        eventType,
+        provider: cfg.provider,
+        recipientMasked: `tg:${chatId}`,
+        ...res,
+      });
+      return res;
+    }
+  }
+
+  // 3. External WhatsApp Cloud Gateways (Green-API / Meta Cloud API)
   const digits = cfg.recipientPhone.replace(/\D/g, '');
   if (digits.length < 7 || digits.length > 18) {
     const res = {
@@ -444,50 +868,6 @@ async function sendWhatsAppMessageDirect(
   }
 
   try {
-    if (cfg.provider === 'callmebot') {
-      if (!cfg.callmebotApiKey) {
-        const res = { ok: false, detail: 'CallMeBot API key is missing.' };
-        recordWhatsAppDeliveryLog({
-          eventType,
-          provider: cfg.provider,
-          recipientMasked: maskPhone(digits),
-          ...res,
-        });
-        return res;
-      }
-      const url = new URL('https://api.callmebot.com/whatsapp.php');
-      url.searchParams.set('phone', `+${digits}`);
-      url.searchParams.set('text', messageText.slice(0, 1500));
-      url.searchParams.set('apikey', cfg.callmebotApiKey);
-
-      const resp = await fetch(url.toString(), {
-        method: 'GET',
-        signal: AbortSignal.timeout(12_000),
-      });
-      const bodyText = clampString(await resp.text(), 220);
-      const lower = bodyText.toLowerCase();
-      const failedInBody =
-        lower.includes('apikey is invalid') ||
-        lower.includes('error') ||
-        !resp.ok;
-      const res = failedInBody
-        ? {
-            ok: false,
-            detail:
-              bodyText.replace(/<[^>]+>/g, ' ').trim() ||
-              `Gateway HTTP ${resp.status}`,
-          }
-        : { ok: true, detail: 'Delivered via CallMeBot' };
-
-      recordWhatsAppDeliveryLog({
-        eventType,
-        provider: cfg.provider,
-        recipientMasked: maskPhone(digits),
-        ...res,
-      });
-      return res;
-    }
-
     if (cfg.provider === 'green_api') {
       const idInst = cfg.greenIdInstance.replace(/\D/g, '');
       const tok = cfg.greenApiToken.trim();
@@ -601,7 +981,7 @@ async function sendWhatsAppMessageDirect(
       detail:
         err instanceof Error
           ? clampString(err.message, 160)
-          : 'Network error reaching WhatsApp gateway.',
+          : 'Network error reaching gateway.',
     };
     recordWhatsAppDeliveryLog({
       eventType,
@@ -1523,7 +1903,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // 6. Protected Admin CRM, Visit Analytics, WhatsApp Alerts & Posture Progress Sender Endpoints
+  // 6. Protected Admin CRM, Visit Analytics, WhatsApp/Telegram Bot Alerts & Posture Progress Endpoints
   app.get('/api/admin/dashboard', requireAdminAuth, (_req, res) => {
     const clientList = Object.values(store.clients)
       .map(toPublicClientProfile)
@@ -1535,27 +1915,206 @@ async function startServer() {
       progressByClient: store.progressByClient,
       whatsappConfig: toPublicWhatsAppConfig(getEffectiveWhatsAppConfig()),
       whatsappLogs: store.whatsappLogs.slice(0, 25),
+      whatsappBotStatus: getEmbeddedWhatsAppBotStatus(),
     });
   });
+
+  app.get('/api/admin/whatsapp/bot/status', requireAdminAuth, (_req, res) => {
+    res.json({
+      whatsappBotStatus: getEmbeddedWhatsAppBotStatus(),
+      whatsappConfig: toPublicWhatsAppConfig(getEffectiveWhatsAppConfig()),
+    });
+  });
+
+  app.post(
+    '/api/admin/whatsapp/bot/connect',
+    requireAdminAuth,
+    async (req, res) => {
+      const freshReset = Boolean(req.body?.reset);
+      await startEmbeddedWhatsAppBot(freshReset);
+      // Wait briefly so fast QR generation is often included immediately
+      await new Promise((r) => setTimeout(r, 900));
+      res.json({
+        whatsappBotStatus: getEmbeddedWhatsAppBotStatus(),
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/whatsapp/bot/pair-code',
+    requireAdminAuth,
+    async (req, res) => {
+      const digits = clampString(req.body?.phone, 24).replace(/\D/g, '');
+      if (digits.length < 7 || digits.length > 18) {
+        res.status(400).json({
+          error:
+            'Enter the WhatsApp phone number with country code (digits, e.g. 79991234567).',
+        });
+        return;
+      }
+      try {
+        if (!waBotSocket || waBotState === 'disconnected') {
+          await startEmbeddedWhatsAppBot(true);
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        if (!waBotSocket) {
+          res.status(500).json({ error: 'Bot socket is not ready yet.' });
+          return;
+        }
+        const rawCode = await waBotSocket.requestPairingCode(digits);
+        waBotPairingCode =
+          rawCode.length === 8
+            ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
+            : rawCode;
+        res.json({
+          pairingCode: waBotPairingCode,
+          whatsappBotStatus: getEmbeddedWhatsAppBotStatus(),
+        });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? clampString(err.message, 160)
+              : 'Could not request pairing code. Use QR code scan instead.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/whatsapp/bot/disconnect',
+    requireAdminAuth,
+    async (_req, res) => {
+      await stopEmbeddedWhatsAppBot(true);
+      res.json({
+        whatsappBotStatus: getEmbeddedWhatsAppBotStatus(),
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/whatsapp/telegram-detect',
+    requireAdminAuth,
+    async (req, res) => {
+      const current = getEffectiveWhatsAppConfig();
+      const candidateTok =
+        typeof req.body?.telegramBotToken === 'string' &&
+        req.body.telegramBotToken.trim().length > 0
+          ? clampString(req.body.telegramBotToken, 128)
+          : current.telegramBotToken;
+
+      if (!TELEGRAM_TOKEN_RE.test(candidateTok)) {
+        res.status(400).json({
+          error:
+            'Enter a valid Telegram Bot Token from @BotFather (e.g. 123456789:ABCdef...).',
+        });
+        return;
+      }
+
+      try {
+        const resp = await fetch(
+          `https://api.telegram.org/bot${candidateTok}/getUpdates?limit=15`,
+          { signal: AbortSignal.timeout(10_000) }
+        );
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          description?: string;
+          result?: Array<{
+            message?: {
+              chat?: {
+                id?: number;
+                first_name?: string;
+                username?: string;
+                title?: string;
+              };
+            };
+            my_chat_member?: {
+              chat?: {
+                id?: number;
+                first_name?: string;
+                username?: string;
+                title?: string;
+              };
+            };
+          }>;
+        };
+        if (!resp.ok || !data.ok) {
+          res.status(400).json({
+            error: data.description || 'Telegram rejected the Bot Token.',
+          });
+          return;
+        }
+        const updates = (data.result || []).slice().reverse();
+        let detectedChatId = '';
+        let detectedLabel = '';
+        for (const u of updates) {
+          const chat = u.message?.chat || u.my_chat_member?.chat;
+          if (chat && typeof chat.id === 'number') {
+            detectedChatId = String(chat.id);
+            detectedLabel =
+              (chat.username ? `@${chat.username}` : '') ||
+              chat.first_name ||
+              chat.title ||
+              detectedChatId;
+            break;
+          }
+        }
+
+        if (!detectedChatId) {
+          res.status(404).json({
+            error:
+              'No messages found yet. Open your bot in Telegram, press /start, and click Auto-Detect again.',
+          });
+          return;
+        }
+
+        store.whatsappConfig = {
+          ...current,
+          enabled: true,
+          provider: 'telegram_bot',
+          telegramBotToken: candidateTok,
+          telegramChatId: detectedChatId,
+          updatedAtIso: new Date().toISOString(),
+        };
+        saveStore();
+
+        res.json({
+          chatId: detectedChatId,
+          chatLabel: detectedLabel,
+          whatsappConfig: toPublicWhatsAppConfig(store.whatsappConfig),
+        });
+      } catch {
+        res.status(502).json({
+          error: 'Could not reach api.telegram.org from server.',
+        });
+      }
+    }
+  );
 
   app.put('/api/admin/whatsapp', requireAdminAuth, (req, res) => {
     const current = getEffectiveWhatsAppConfig();
     const rawProvider = clampString(req.body?.provider, 24);
     const provider: WhatsAppProviderType =
-      rawProvider === 'green_api' || rawProvider === 'meta_cloud'
+      rawProvider === 'telegram_bot' ||
+      rawProvider === 'green_api' ||
+      rawProvider === 'meta_cloud'
         ? rawProvider
-        : 'callmebot';
+        : 'self_hosted_bot';
 
     const recipientPhone = clampString(req.body?.recipientPhone, 28);
     const enabled = Boolean(req.body?.enabled);
     const notifyNewLeads = req.body?.notifyNewLeads !== false;
     const notifyNewRegistrations = req.body?.notifyNewRegistrations !== false;
 
-    const nextCallmebotKey =
-      typeof req.body?.callmebotApiKey === 'string' &&
-      req.body.callmebotApiKey.trim().length > 0
-        ? clampString(req.body.callmebotApiKey, 128)
-        : current.callmebotApiKey;
+    const nextTelegramToken =
+      typeof req.body?.telegramBotToken === 'string' &&
+      req.body.telegramBotToken.trim().length > 0
+        ? clampString(req.body.telegramBotToken, 128)
+        : current.telegramBotToken;
+    const nextTelegramChatId =
+      typeof req.body?.telegramChatId === 'string'
+        ? clampString(req.body.telegramChatId, 32)
+        : current.telegramChatId;
 
     const nextGreenHost = sanitizeGreenApiOrigin(
       typeof req.body?.greenApiHost === 'string'
@@ -1588,7 +2147,8 @@ async function startServer() {
       recipientPhone,
       notifyNewLeads,
       notifyNewRegistrations,
-      callmebotApiKey: nextCallmebotKey,
+      telegramBotToken: nextTelegramToken,
+      telegramChatId: nextTelegramChatId,
       greenApiHost: nextGreenHost,
       greenIdInstance: nextGreenInstance,
       greenApiToken: nextGreenToken,
@@ -1601,13 +2161,14 @@ async function startServer() {
     res.json({
       whatsappConfig: toPublicWhatsAppConfig(store.whatsappConfig),
       whatsappLogs: store.whatsappLogs.slice(0, 25),
+      whatsappBotStatus: getEmbeddedWhatsAppBotStatus(),
     });
   });
 
   app.post('/api/admin/whatsapp/test', requireAdminAuth, async (_req, res) => {
     const cfg = getEffectiveWhatsAppConfig();
     const testText = [
-      '✅ *Eli Z. Goetter — WhatsApp Alerts Connected*',
+      '✅ *Eli Z. Goetter — Bot Alerts Connected*',
       'New client registrations and posture inquiries will arrive here automatically.',
     ].join('\n');
     const result = await sendWhatsAppMessageDirect(cfg, 'test', testText);

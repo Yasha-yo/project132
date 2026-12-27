@@ -912,7 +912,20 @@ export async function logoutAdminSession(token: string): Promise<void> {
   }
 }
 
-export type WhatsAppProviderType = 'callmebot' | 'green_api' | 'meta_cloud';
+export type WhatsAppProviderType =
+  | 'self_hosted_bot'
+  | 'telegram_bot'
+  | 'green_api'
+  | 'meta_cloud';
+
+export interface EmbeddedWhatsAppBotStatus {
+  state: 'disconnected' | 'connecting' | 'qr_ready' | 'connected';
+  connectedPhone: string;
+  qrText: string;
+  qrDataUrl: string;
+  pairingCode: string;
+  lastError: string;
+}
 
 export interface AdminWhatsAppConfig {
   enabled: boolean;
@@ -920,8 +933,9 @@ export interface AdminWhatsAppConfig {
   recipientPhone: string;
   notifyNewLeads: boolean;
   notifyNewRegistrations: boolean;
-  hasCallmebotApiKey: boolean;
-  callmebotApiKeyPreview: string;
+  hasTelegramBotToken: boolean;
+  telegramBotTokenPreview: string;
+  telegramChatId: string;
   greenApiHost: string;
   greenIdInstance: string;
   hasGreenApiToken: boolean;
@@ -949,6 +963,7 @@ export interface AdminDashboardPayload {
   progressByClient: Record<string, PostureProgressSnapshot[]>;
   whatsappConfig?: AdminWhatsAppConfig;
   whatsappLogs?: WhatsAppDeliveryLogEntry[];
+  whatsappBotStatus?: EmbeddedWhatsAppBotStatus;
 }
 
 export async function fetchAdminDashboardData(
@@ -966,6 +981,120 @@ export async function fetchAdminDashboardData(
   return (await resp.json()) as AdminDashboardPayload;
 }
 
+export async function fetchEmbeddedWhatsAppBotStatus(token: string): Promise<{
+  whatsappBotStatus: EmbeddedWhatsAppBotStatus;
+  whatsappConfig: AdminWhatsAppConfig;
+}> {
+  const resp = await fetch('/api/admin/whatsapp/bot/status', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!resp.ok) {
+    throw new Error('Failed to check WhatsApp Bot status.');
+  }
+  return (await resp.json()) as {
+    whatsappBotStatus: EmbeddedWhatsAppBotStatus;
+    whatsappConfig: AdminWhatsAppConfig;
+  };
+}
+
+export async function connectEmbeddedWhatsAppBot(
+  token: string,
+  reset = false
+): Promise<EmbeddedWhatsAppBotStatus> {
+  const resp = await fetch('/api/admin/whatsapp/bot/connect', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reset }),
+  });
+  if (!resp.ok) {
+    throw new Error('Failed to start embedded WhatsApp Bot.');
+  }
+  const data = (await resp.json()) as {
+    whatsappBotStatus: EmbeddedWhatsAppBotStatus;
+  };
+  return data.whatsappBotStatus;
+}
+
+export async function requestEmbeddedWhatsAppPairingCode(
+  token: string,
+  phone: string
+): Promise<{
+  pairingCode: string;
+  whatsappBotStatus: EmbeddedWhatsAppBotStatus;
+}> {
+  const resp = await fetch('/api/admin/whatsapp/bot/pair-code', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ phone }),
+  });
+  const data = (await resp.json()) as {
+    pairingCode?: string;
+    whatsappBotStatus?: EmbeddedWhatsAppBotStatus;
+    error?: string;
+  };
+  if (!resp.ok || !data.pairingCode || !data.whatsappBotStatus) {
+    throw new Error(data.error || 'Could not generate pairing code.');
+  }
+  return {
+    pairingCode: data.pairingCode,
+    whatsappBotStatus: data.whatsappBotStatus,
+  };
+}
+
+export async function disconnectEmbeddedWhatsAppBot(
+  token: string
+): Promise<EmbeddedWhatsAppBotStatus> {
+  const resp = await fetch('/api/admin/whatsapp/bot/disconnect', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!resp.ok) {
+    throw new Error('Failed to disconnect WhatsApp Bot.');
+  }
+  const data = (await resp.json()) as {
+    whatsappBotStatus: EmbeddedWhatsAppBotStatus;
+  };
+  return data.whatsappBotStatus;
+}
+
+export async function detectTelegramBotChatId(
+  token: string,
+  telegramBotToken?: string
+): Promise<{
+  chatId: string;
+  chatLabel: string;
+  whatsappConfig: AdminWhatsAppConfig;
+}> {
+  const resp = await fetch('/api/admin/whatsapp/telegram-detect', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ telegramBotToken }),
+  });
+  const data = (await resp.json()) as {
+    chatId?: string;
+    chatLabel?: string;
+    whatsappConfig?: AdminWhatsAppConfig;
+    error?: string;
+  };
+  if (!resp.ok || !data.chatId || !data.whatsappConfig) {
+    throw new Error(data.error || 'Could not auto-detect Telegram Chat ID.');
+  }
+  return {
+    chatId: data.chatId,
+    chatLabel: data.chatLabel || data.chatId,
+    whatsappConfig: data.whatsappConfig,
+  };
+}
+
 export async function saveAdminWhatsAppConfig(
   token: string,
   input: {
@@ -974,7 +1103,8 @@ export async function saveAdminWhatsAppConfig(
     recipientPhone: string;
     notifyNewLeads: boolean;
     notifyNewRegistrations: boolean;
-    callmebotApiKey?: string;
+    telegramBotToken?: string;
+    telegramChatId?: string;
     greenApiHost?: string;
     greenIdInstance?: string;
     greenApiToken?: string;
@@ -984,6 +1114,7 @@ export async function saveAdminWhatsAppConfig(
 ): Promise<{
   whatsappConfig: AdminWhatsAppConfig;
   whatsappLogs: WhatsAppDeliveryLogEntry[];
+  whatsappBotStatus?: EmbeddedWhatsAppBotStatus;
 }> {
   const resp = await fetch('/api/admin/whatsapp', {
     method: 'PUT',
@@ -994,11 +1125,12 @@ export async function saveAdminWhatsAppConfig(
     body: JSON.stringify(input),
   });
   if (!resp.ok) {
-    throw new Error('Failed to save WhatsApp alert settings.');
+    throw new Error('Failed to save notification settings.');
   }
   return (await resp.json()) as {
     whatsappConfig: AdminWhatsAppConfig;
     whatsappLogs: WhatsAppDeliveryLogEntry[];
+    whatsappBotStatus?: EmbeddedWhatsAppBotStatus;
   };
 }
 
@@ -1012,7 +1144,7 @@ export async function sendAdminWhatsAppTest(token: string): Promise<{
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) {
-    throw new Error('Failed to trigger test WhatsApp message.');
+    throw new Error('Failed to trigger test alert.');
   }
   return (await resp.json()) as {
     ok: boolean;

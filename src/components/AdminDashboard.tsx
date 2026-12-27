@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import QRCode from 'qrcode';
 import {
   Activity,
   AlertCircle,
@@ -12,18 +19,26 @@ import {
   Mail,
   MessageSquare,
   Phone,
+  QrCode,
   RefreshCw,
   Send,
+  Smartphone,
   Trash2,
+  Unplug,
   Users,
 } from 'lucide-react';
 import { BODY_CONCERN_AREAS } from '../data/eliContent';
 import {
+  connectEmbeddedWhatsAppBot,
   deleteAdminLeadRecord,
+  detectTelegramBotChatId,
+  disconnectEmbeddedWhatsAppBot,
   fetchAdminDashboardData,
+  fetchEmbeddedWhatsAppBotStatus,
   getAdminAuthStatus,
   loginAdminWithPassword,
   logoutAdminSession,
+  requestEmbeddedWhatsAppPairingCode,
   saveAdminWhatsAppConfig,
   sendAdminClientProgress,
   sendAdminLeadReply,
@@ -35,6 +50,7 @@ import {
   type AnalyticsVisitRecord,
   type CarePhase,
   type ClientProfileSummary,
+  type EmbeddedWhatsAppBotStatus,
   type LeadStatus,
   type PortalLeadRecord,
   type PostureProgressSnapshot,
@@ -133,17 +149,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Visitor Log Filter
   const [visitEventFilter, setVisitEventFilter] = useState<string>('all');
 
-  // WhatsApp Notification Settings State
+  // WhatsApp & Telegram Bot Notification Settings State
   const [waSavedConfig, setWaSavedConfig] =
     useState<AdminWhatsAppConfig | null>(null);
   const [waLogs, setWaLogs] = useState<WhatsAppDeliveryLogEntry[]>([]);
   const [waEnabled, setWaEnabled] = useState<boolean>(false);
   const [waProvider, setWaProvider] =
-    useState<WhatsAppProviderType>('callmebot');
+    useState<WhatsAppProviderType>('self_hosted_bot');
   const [waPhone, setWaPhone] = useState<string>('');
   const [waNotifyLeads, setWaNotifyLeads] = useState<boolean>(true);
   const [waNotifyRegs, setWaNotifyRegs] = useState<boolean>(true);
-  const [waCallmebotKey, setWaCallmebotKey] = useState<string>('');
+
+  // Embedded Self-Hosted WhatsApp Bot State
+  const [waBotStatus, setWaBotStatus] = useState<EmbeddedWhatsAppBotStatus>({
+    state: 'disconnected',
+    connectedPhone: '',
+    qrText: '',
+    qrDataUrl: '',
+    pairingCode: '',
+    lastError: '',
+  });
+  const [waBusyBot, setWaBusyBot] = useState<boolean>(false);
+  const [waPairPhoneInput, setWaPairPhoneInput] = useState<string>('');
+  const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Telegram Bot State
+  const [waTelegramToken, setWaTelegramToken] = useState<string>('');
+  const [waTelegramChatId, setWaTelegramChatId] = useState<string>('');
+  const [waDetectingTg, setWaDetectingTg] = useState<boolean>(false);
+
+  // External WhatsApp Gateways State
   const [waGreenHost, setWaGreenHost] = useState<string>(
     'https://api.green-api.com'
   );
@@ -166,6 +201,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setWaPhone(cfg.recipientPhone);
     setWaNotifyLeads(cfg.notifyNewLeads);
     setWaNotifyRegs(cfg.notifyNewRegistrations);
+    setWaTelegramChatId(cfg.telegramChatId || '');
     setWaGreenHost(cfg.greenApiHost || 'https://api.green-api.com');
     setWaGreenInstance(cfg.greenIdInstance || '');
     setWaMetaPhoneId(cfg.metaPhoneNumberId || '');
@@ -174,6 +210,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     void getAdminAuthStatus().then(setAuthStatus);
   }, []);
+
+  // Draw live WhatsApp QR payload onto canvas safely without data: image src
+  useEffect(() => {
+    if (!waBotStatus.qrText || !qrCanvasRef.current) return;
+    void QRCode.toCanvas(qrCanvasRef.current, waBotStatus.qrText, {
+      width: 244,
+      margin: 2,
+      color: { dark: '#180814', light: '#FFFFFF' },
+    }).catch(() => {
+      // Ignore canvas render error
+    });
+  }, [waBotStatus.qrText, section, waProvider]);
+
+  // Poll embedded WhatsApp Bot pairing progress while QR / pairing is active
+  useEffect(() => {
+    if (
+      !adminToken ||
+      section !== 'whatsapp' ||
+      (waBotStatus.state !== 'connecting' && waBotStatus.state !== 'qr_ready')
+    ) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      void fetchEmbeddedWhatsAppBotStatus(adminToken)
+        .then((res) => {
+          setWaBotStatus(res.whatsappBotStatus);
+          if (res.whatsappBotStatus.state === 'connected') {
+            hydrateWhatsAppState(res.whatsappConfig);
+            setWaFeedback({
+              ok: true,
+              text: `WhatsApp Bot linked (+${res.whatsappBotStatus.connectedPhone})! Click "Save & Send Test Alert" to verify.`,
+            });
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll errors
+        });
+    }, 2200);
+
+    return () => window.clearInterval(timer);
+  }, [adminToken, section, waBotStatus.state, hydrateWhatsAppState]);
 
   const refreshDashboard = useCallback(
     async (token: string) => {
@@ -188,6 +266,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         hydrateWhatsAppState(payload.whatsappConfig);
         if (payload.whatsappLogs) {
           setWaLogs(payload.whatsappLogs);
+        }
+        if (payload.whatsappBotStatus) {
+          setWaBotStatus(payload.whatsappBotStatus);
         }
         if (payload.clients[0]) {
           setSelectedClientUid((prev) => prev || payload.clients[0].uid);
@@ -438,6 +519,117 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleStartEmbeddedWaBot = async (reset = false) => {
+    if (!adminToken) return;
+    setWaBusyBot(true);
+    setWaFeedback(null);
+    try {
+      const status = await connectEmbeddedWhatsAppBot(adminToken, reset);
+      setWaBotStatus(status);
+      setWaProvider('self_hosted_bot');
+      setWaEnabled(true);
+    } catch (err) {
+      setWaFeedback({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not start embedded WhatsApp Bot.',
+      });
+    } finally {
+      setWaBusyBot(false);
+    }
+  };
+
+  const handleRequestWaPairingCode = async () => {
+    if (!adminToken) return;
+    const targetPhone = (waPairPhoneInput || waPhone).trim();
+    if (targetPhone.replace(/\D/g, '').length < 7) {
+      setWaFeedback({
+        ok: false,
+        text: 'Enter your phone number with country code (e.g. +79991234567) to get an 8-digit pairing code.',
+      });
+      return;
+    }
+    setWaBusyBot(true);
+    setWaFeedback(null);
+    try {
+      const res = await requestEmbeddedWhatsAppPairingCode(
+        adminToken,
+        targetPhone
+      );
+      setWaBotStatus(res.whatsappBotStatus);
+      if (!waPhone) {
+        setWaPhone(targetPhone);
+      }
+    } catch (err) {
+      setWaFeedback({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not request WhatsApp 8-digit pairing code.',
+      });
+    } finally {
+      setWaBusyBot(false);
+    }
+  };
+
+  const handleDisconnectEmbeddedWaBot = async () => {
+    if (!adminToken) return;
+    setWaBusyBot(true);
+    setWaFeedback(null);
+    try {
+      const status = await disconnectEmbeddedWhatsAppBot(adminToken);
+      setWaBotStatus(status);
+      setWaFeedback({
+        ok: true,
+        text: 'Embedded WhatsApp Bot unlinked from server.',
+      });
+    } catch (err) {
+      setWaFeedback({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not disconnect WhatsApp Bot.',
+      });
+    } finally {
+      setWaBusyBot(false);
+    }
+  };
+
+  const handleDetectTelegramChatId = async () => {
+    if (!adminToken) return;
+    setWaDetectingTg(true);
+    setWaFeedback(null);
+    try {
+      const res = await detectTelegramBotChatId(
+        adminToken,
+        waTelegramToken.trim() || undefined
+      );
+      hydrateWhatsAppState(res.whatsappConfig);
+      setWaTelegramChatId(res.chatId);
+      setWaTelegramToken('');
+      setWaEnabled(true);
+      setWaProvider('telegram_bot');
+      setWaFeedback({
+        ok: true,
+        text: `Telegram Chat ID detected (${res.chatLabel}: ${res.chatId}) and saved! Click "Save & Send Test Alert" to verify.`,
+      });
+    } catch (err) {
+      setWaFeedback({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not detect Chat ID. Open your Telegram bot, press /start, then click Auto-Detect again.',
+      });
+    } finally {
+      setWaDetectingTg(false);
+    }
+  };
+
   const handleSaveWhatsAppSettings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!adminToken) return false;
@@ -451,7 +643,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         recipientPhone: waPhone,
         notifyNewLeads: waNotifyLeads,
         notifyNewRegistrations: waNotifyRegs,
-        callmebotApiKey: waCallmebotKey.trim() || undefined,
+        telegramBotToken: waTelegramToken.trim() || undefined,
+        telegramChatId: waTelegramChatId.trim(),
         greenApiHost: waGreenHost.trim(),
         greenIdInstance: waGreenInstance.trim(),
         greenApiToken: waGreenToken.trim() || undefined,
@@ -460,18 +653,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       hydrateWhatsAppState(saved.whatsappConfig);
       setWaLogs(saved.whatsappLogs);
-      setWaCallmebotKey('');
+      if (saved.whatsappBotStatus) {
+        setWaBotStatus(saved.whatsappBotStatus);
+      }
+      setWaTelegramToken('');
       setWaGreenToken('');
       setWaMetaToken('');
       setWaFeedback({
         ok: true,
-        text: 'WhatsApp notification settings saved on server.',
+        text: 'Notification bot settings saved on server.',
       });
       return true;
     } catch {
       setWaFeedback({
         ok: false,
-        text: 'Could not save WhatsApp settings.',
+        text: 'Could not save notification settings.',
       });
       return false;
     } finally {
@@ -494,13 +690,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setWaFeedback({
         ok: res.ok,
         text: res.ok
-          ? `Test message sent! (${res.detail})`
+          ? `Test alert sent! (${res.detail})`
           : `Delivery failed: ${res.detail}`,
       });
     } catch {
       setWaFeedback({
         ok: false,
-        text: 'Could not trigger test WhatsApp message.',
+        text: 'Could not trigger test alert.',
       });
     } finally {
       setTestingWa(false);
@@ -679,8 +875,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {
                   id: 'whatsapp',
                   label: waSavedConfig?.enabled
-                    ? 'WhatsApp Alerts (Active)'
-                    : 'WhatsApp Alerts',
+                    ? 'WhatsApp / Bot Alerts (On)'
+                    : 'WhatsApp / Bot Alerts',
                   icon: Bell,
                 },
                 {
@@ -742,7 +938,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 'Client Posture Alignment & Progress Sender'}
               {section === 'inquiries' && 'Client Inquiries & Direct Messaging'}
               {section === 'whatsapp' &&
-                'Instant WhatsApp Alerts for Registrations & Inquiries'}
+                'Self-Hosted WhatsApp Bot & Telegram Bot Alerts'}
               {section === 'visitors' && 'Live Visitor & Funnel Session Stream'}
             </h1>
             <p className="text-xs text-[#D4BAC6]">
@@ -1453,7 +1649,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* 4. WHATSAPP INSTANT ALERTS CONFIGURATION & DELIVERY LOG */}
+        {/* 4. SELF-HOSTED WHATSAPP BOT & TELEGRAM BOT ALERTS */}
         {section === 'whatsapp' && (
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
             <form
@@ -1463,11 +1659,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F7ECEF]/10 pb-3">
                 <div>
                   <h2 className="text-base font-bold text-[#F7ECEF]">
-                    Automatic WhatsApp Notifications
+                    Instant Bot Alerts (WhatsApp &amp; Telegram)
                   </h2>
                   <p className="text-xs text-[#D4BAC6]">
-                    Receive instant WhatsApp messages on your phone whenever a
-                    client registers or submits an inquiry.
+                    Run your own WhatsApp Bot directly on this server (linked via
+                    QR code) or connect an official Telegram Bot — no third-party
+                    middlemen.
                   </p>
                 </div>
 
@@ -1519,43 +1716,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </label>
               </div>
 
-              {/* Recipient Phone */}
+              {/* Bot / Gateway Selector */}
               <div>
                 <label className="block text-xs font-semibold text-[#EAD7DF]">
-                  Your WhatsApp Number (with country code)
+                  Delivery Bot / Channel
                 </label>
-                <input
-                  type="text"
-                  maxLength={28}
-                  value={waPhone}
-                  onChange={(e) => setWaPhone(e.target.value)}
-                  placeholder="+79991234567 or +13035550199"
-                  className="mt-1 w-full rounded-xl border border-[#F7ECEF]/18 bg-[#160612] px-3.5 py-2.5 text-sm text-[#F7ECEF] placeholder-[#D4BAC6]/55 focus:border-[#F2798F] focus:outline-none"
-                />
-              </div>
-
-              {/* Provider Selector */}
-              <div>
-                <label className="block text-xs font-semibold text-[#EAD7DF]">
-                  WhatsApp Delivery Gateway
-                </label>
-                <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {(
                     [
                       {
-                        id: 'callmebot',
-                        title: 'CallMeBot (Free)',
-                        sub: '30-sec personal bot',
+                        id: 'self_hosted_bot',
+                        title: 'WhatsApp Bot (On Server)',
+                        sub: 'Scan QR or 8-digit code — Free, 24/7',
+                      },
+                      {
+                        id: 'telegram_bot',
+                        title: 'Telegram Bot (@BotFather)',
+                        sub: 'Official Telegram Bot — Free, 10 sec',
                       },
                       {
                         id: 'green_api',
                         title: 'Green-API',
-                        sub: 'QR personal WhatsApp',
+                        sub: 'External WhatsApp Cloud instance',
                       },
                       {
                         id: 'meta_cloud',
                         title: 'Meta Cloud API',
-                        sub: 'Official Business API',
+                        sub: 'Official WhatsApp Business API',
                       },
                     ] as const
                   ).map((p) => (
@@ -1576,44 +1763,265 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Provider-Specific Fields */}
-              {waProvider === 'callmebot' && (
+              {/* Recipient WhatsApp Phone (for WhatsApp channels) */}
+              {waProvider !== 'telegram_bot' && (
+                <div>
+                  <label className="block text-xs font-semibold text-[#EAD7DF]">
+                    Recipient WhatsApp Number (with country code)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={28}
+                    value={waPhone}
+                    onChange={(e) => setWaPhone(e.target.value)}
+                    placeholder={
+                      waBotStatus.connectedPhone
+                        ? `+${waBotStatus.connectedPhone}`
+                        : '+79991234567 or +13035550199'
+                    }
+                    className="mt-1 w-full rounded-xl border border-[#F7ECEF]/18 bg-[#160612] px-3.5 py-2.5 text-sm text-[#F7ECEF] placeholder-[#D4BAC6]/55 focus:border-[#F2798F] focus:outline-none"
+                  />
+                  {waProvider === 'self_hosted_bot' && (
+                    <p className="mt-1 text-[11px] text-[#D4BAC6]">
+                      Leave equal to your linked WhatsApp number to send alerts to
+                      your own &ldquo;Message Yourself&rdquo; chat, or enter any
+                      other number.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* 1. EMBEDDED SELF-HOSTED WHATSAPP BOT (RUNS DIRECTLY ON VPS) */}
+              {waProvider === 'self_hosted_bot' && (
+                <div className="space-y-3.5 rounded-xl border border-[#F7ECEF]/14 bg-[#160612] p-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Smartphone className="h-4 w-4 text-[#F2798F]" />
+                      <span className="font-bold text-[#F7ECEF]">
+                        Embedded Server WhatsApp Bot
+                      </span>
+                    </div>
+
+                    <span
+                      className={`rounded-lg px-2.5 py-1 font-mono-num text-[11px] font-semibold ${
+                        waBotStatus.state === 'connected'
+                          ? 'border border-emerald-400/40 bg-emerald-950/60 text-emerald-300'
+                          : waBotStatus.state === 'qr_ready' ||
+                            waBotStatus.state === 'connecting'
+                          ? 'border border-amber-300/40 bg-amber-950/50 text-amber-200'
+                          : 'border border-[#F7ECEF]/16 bg-[#230B1E] text-[#D4BAC6]'
+                      }`}
+                    >
+                      {waBotStatus.state === 'connected' &&
+                        `CONNECTED (+${waBotStatus.connectedPhone})`}
+                      {waBotStatus.state === 'qr_ready' && 'WAITING FOR SCAN'}
+                      {waBotStatus.state === 'connecting' && 'STARTING BOT...'}
+                      {waBotStatus.state === 'disconnected' && 'NOT LINKED'}
+                    </span>
+                  </div>
+
+                  {waBotStatus.lastError && (
+                    <p className="rounded-lg border border-[#FF8A9B]/35 bg-[#3B1021] px-3 py-2 text-[11px] text-[#FFD5DC]">
+                      {waBotStatus.lastError}
+                    </p>
+                  )}
+
+                  {waBotStatus.state === 'connected' && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-400/25 bg-emerald-950/25 p-3">
+                      <div className="space-y-0.5">
+                        <p className="font-semibold text-emerald-200">
+                          Linked to WhatsApp +{waBotStatus.connectedPhone}
+                        </p>
+                        <p className="text-[11px] text-[#D4BAC6]">
+                          Session keys are stored encrypted on your VPS and
+                          auto-reconnect after server restarts.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={waBusyBot}
+                        onClick={() => void handleDisconnectEmbeddedWaBot()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#FF8A9B]/35 bg-[#360F1E] px-3 py-1.5 text-xs font-semibold text-[#FFB4C0] hover:border-[#FF8A9B] disabled:opacity-50"
+                      >
+                        <Unplug className="h-3.5 w-3.5" />
+                        <span>Unlink Device</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {waBotStatus.state === 'disconnected' && (
+                    <div className="space-y-3">
+                      <p className="text-[#D4BAC6]">
+                        Click below to launch the WhatsApp bot directly on your
+                        server and link your WhatsApp in 10 seconds via QR code
+                        (or 8-digit phone code).
+                      </p>
+                      <button
+                        type="button"
+                        disabled={waBusyBot}
+                        onClick={() => void handleStartEmbeddedWaBot(true)}
+                        className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+                      >
+                        <QrCode className="h-4 w-4" />
+                        <span>
+                          {waBusyBot
+                            ? 'Starting Bot...'
+                            : 'Start Bot & Generate WhatsApp QR'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {(waBotStatus.state === 'connecting' ||
+                    waBotStatus.state === 'qr_ready') && (
+                    <div className="space-y-4">
+                      <div className="flex flex-col items-center gap-4 rounded-xl border border-[#F7ECEF]/12 bg-[#230B1E] p-4 sm:flex-row">
+                        <div className="flex h-[248px] w-[248px] shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white p-1 shadow-lg">
+                          {waBotStatus.qrText ? (
+                            <canvas
+                              ref={qrCanvasRef}
+                              aria-label="WhatsApp Linked Devices QR Code"
+                              className="h-full w-full"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center gap-2 px-4 text-center text-xs font-semibold text-[#230B1E]">
+                              <RefreshCw className="h-5 w-5 animate-spin text-[#D9384A]" />
+                              <span>Generating live WhatsApp QR...</span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-2 text-[#EAD7DF]">
+                          <p className="font-bold text-white">
+                            Scan from your phone:
+                          </p>
+                          <ol className="list-decimal space-y-1 pl-4 text-[11px] text-[#D4BAC6]">
+                            <li>Open WhatsApp on your phone.</li>
+                            <li>
+                              Tap <strong className="text-white">Settings</strong>{' '}
+                              (or menu &#8942;) &rarr;{' '}
+                              <strong className="text-white">
+                                Linked Devices
+                              </strong>
+                              .
+                            </li>
+                            <li>
+                              Tap{' '}
+                              <strong className="text-white">
+                                Link a Device
+                              </strong>{' '}
+                              and point your camera at this QR code.
+                            </li>
+                          </ol>
+
+                          <div className="flex flex-wrap gap-2 pt-2">
+                            <button
+                              type="button"
+                              disabled={waBusyBot}
+                              onClick={() => void handleStartEmbeddedWaBot(true)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#F7ECEF]/18 bg-[#160612] px-3 py-1.5 text-[11px] font-semibold text-[#EAD7DF] hover:border-[#F2798F]"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              <span>Refresh QR</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={waBusyBot}
+                              onClick={() =>
+                                void handleDisconnectEmbeddedWaBot()
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#F7ECEF]/14 bg-[#160612] px-3 py-1.5 text-[11px] text-[#D4BAC6] hover:text-white"
+                            >
+                              <span>Cancel</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Optional 8-digit phone pairing code (no camera needed) */}
+                      <div className="space-y-2 rounded-xl border border-[#F7ECEF]/10 bg-[#1D0818] p-3">
+                        <p className="font-semibold text-[#EAD7DF]">
+                          Opening from your phone? Link with an 8-digit code
+                          instead of scanning QR:
+                        </p>
+                        <div className="flex flex-col gap-2 sm:flex-row">
+                          <input
+                            type="text"
+                            maxLength={24}
+                            value={waPairPhoneInput}
+                            onChange={(e) =>
+                              setWaPairPhoneInput(e.target.value)
+                            }
+                            placeholder={
+                              waPhone || 'Your WhatsApp number (+79991234567)'
+                            }
+                            className="flex-1 rounded-lg border border-[#F7ECEF]/18 bg-[#160612] px-3 py-2 text-xs text-[#F7ECEF]"
+                          />
+                          <button
+                            type="button"
+                            disabled={waBusyBot}
+                            onClick={() => void handleRequestWaPairingCode()}
+                            className="whitespace-nowrap rounded-lg border border-[#F2798F]/40 bg-[#33122C] px-3.5 py-2 text-xs font-semibold text-white hover:border-[#F2798F] disabled:opacity-50"
+                          >
+                            Get 8-Digit Code
+                          </button>
+                        </div>
+                        {waBotStatus.pairingCode && (
+                          <div className="mt-2 rounded-lg border border-emerald-400/35 bg-emerald-950/40 p-2.5 text-center">
+                            <p className="text-[11px] text-emerald-200">
+                              In WhatsApp &rarr; Linked Devices &rarr;{' '}
+                              <strong>Link with phone number instead</strong>,
+                              enter:
+                            </p>
+                            <p className="mt-1 font-mono-num text-lg font-bold tracking-widest text-white">
+                              {waBotStatus.pairingCode}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 2. OFFICIAL TELEGRAM BOT (@BotFather) */}
+              {waProvider === 'telegram_bot' && (
                 <div className="space-y-3 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3.5 text-xs">
                   <div className="space-y-1.5 text-[#D4BAC6]">
                     <p className="font-bold text-[#F7ECEF]">
-                      How to get your free CallMeBot API Key in 20 seconds:
+                      Connect a Telegram Bot in 20 seconds:
                     </p>
                     <p>
-                      1. Send{' '}
-                      <code className="rounded bg-[#2A0E23] px-1.5 py-0.5 text-[#F2798F]">
-                        I allow callmebot to send me messages
-                      </code>{' '}
-                      on WhatsApp to{' '}
-                      <strong className="text-white">+34 644 71 81 99</strong>{' '}
-                      (or click the quick link below from the phone/PC with your
-                      WhatsApp).
+                      1. Open{' '}
+                      <a
+                        href="https://t.me/BotFather"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-emerald-300 underline hover:text-emerald-200"
+                      >
+                        <span>@BotFather</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                      , send <code className="text-[#F2798F]">/newbot</code>, and
+                      paste the HTTP API Token below.
                     </p>
-                    <a
-                      href="https://wa.me/34644718199?text=I%20allow%20callmebot%20to%20send%20me%20messages"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 font-semibold text-emerald-300 underline hover:text-emerald-200"
-                    >
-                      <span>Open WhatsApp Activation Chat</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
                     <p>
-                      2. Paste the numeric <strong>apikey</strong> returned by
-                      the bot below:
+                      2. Open your newly created bot in Telegram, press{' '}
+                      <strong className="text-white">Start (/start)</strong>, and
+                      click{' '}
+                      <strong className="text-white">
+                        Auto-Detect My Chat ID
+                      </strong>
+                      .
                     </p>
                   </div>
 
                   <div>
                     <label className="block text-xs font-semibold text-[#EAD7DF]">
-                      CallMeBot API Key{' '}
-                      {waSavedConfig?.hasCallmebotApiKey && (
+                      Telegram Bot Token{' '}
+                      {waSavedConfig?.hasTelegramBotToken && (
                         <span className="font-normal text-emerald-300">
-                          (Saved {waSavedConfig.callmebotApiKeyPreview} — leave
+                          (Saved {waSavedConfig.telegramBotTokenPreview} — leave
                           blank to keep)
                         </span>
                       )}
@@ -1621,26 +2029,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <input
                       type="password"
                       maxLength={128}
-                      value={waCallmebotKey}
-                      onChange={(e) => setWaCallmebotKey(e.target.value)}
+                      value={waTelegramToken}
+                      onChange={(e) => setWaTelegramToken(e.target.value)}
                       placeholder={
-                        waSavedConfig?.hasCallmebotApiKey
-                          ? 'Saved on server — enter new key to replace'
-                          : 'Paste CallMeBot API key (e.g. 1234567)'
+                        waSavedConfig?.hasTelegramBotToken
+                          ? 'Saved on server — enter new token to replace'
+                          : '123456789:AAH...'
                       }
                       className="mt-1 w-full rounded-xl border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 text-xs text-[#F7ECEF] focus:border-[#F2798F] focus:outline-none"
                     />
                   </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#EAD7DF]">
+                      Your Telegram Chat ID
+                    </label>
+                    <div className="mt-1 flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="text"
+                        maxLength={32}
+                        value={waTelegramChatId}
+                        onChange={(e) => setWaTelegramChatId(e.target.value)}
+                        placeholder="e.g. 482910384"
+                        className="flex-1 rounded-xl border border-[#F7ECEF]/18 bg-[#230B1E] px-3 py-2 font-mono-num text-xs text-[#F7ECEF] focus:border-[#F2798F] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={waDetectingTg}
+                        onClick={() => void handleDetectTelegramChatId()}
+                        className="whitespace-nowrap rounded-xl border border-emerald-400/40 bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:border-emerald-300 disabled:opacity-50"
+                      >
+                        {waDetectingTg
+                          ? 'Detecting...'
+                          : 'Auto-Detect My Chat ID'}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
 
+              {/* 3. GREEN-API */}
               {waProvider === 'green_api' && (
                 <div className="space-y-3 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3.5 text-xs">
                   <p className="text-[#D4BAC6]">
-                    Connect your personal WhatsApp via QR code on a free{' '}
-                    <strong className="text-white">Green-API</strong> Developer
-                    instance and paste <code className="text-[#F2798F]">idInstance</code> and{' '}
-                    <code className="text-[#F2798F]">apiTokenInstance</code>.
+                    Connect via an external{' '}
+                    <strong className="text-white">Green-API</strong> instance by
+                    pasting <code className="text-[#F2798F]">idInstance</code>{' '}
+                    and <code className="text-[#F2798F]">apiTokenInstance</code>.
                   </p>
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     <div>
@@ -1695,6 +2130,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               )}
 
+              {/* 4. META CLOUD API */}
               {waProvider === 'meta_cloud' && (
                 <div className="space-y-3 rounded-xl border border-[#F7ECEF]/12 bg-[#160612] p-3.5 text-xs">
                   <div>
@@ -1767,7 +2203,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <span>
                     {testingWa
                       ? 'Sending Test...'
-                      : 'Save & Send Test WhatsApp'}
+                      : 'Save & Send Test Alert'}
                   </span>
                 </button>
               </div>
@@ -1776,19 +2212,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {/* Delivery Log */}
             <div className="rounded-xl border border-[#F7ECEF]/14 bg-[#230B1E] p-4 sm:p-6 lg:col-span-5">
               <h2 className="text-base font-bold text-[#F7ECEF]">
-                Recent WhatsApp Delivery Log
+                Recent Bot Delivery Log
               </h2>
               <p className="mt-0.5 text-xs text-[#D4BAC6]">
-                Last 25 outgoing registration &amp; inquiry alerts
+                Last 40 outgoing registration &amp; inquiry alerts
               </p>
 
               {waLogs.length === 0 ? (
                 <div className="mt-4 rounded-xl border border-[#F7ECEF]/10 bg-[#160612] p-5 text-xs text-[#D4BAC6]">
-                  No WhatsApp alerts sent yet. Configure your number and click
-                  “Save &amp; Send Test WhatsApp” to verify delivery.
+                  No bot alerts sent yet. Pair your WhatsApp Bot via QR (or
+                  connect a Telegram Bot) and click &ldquo;Save &amp; Send Test
+                  Alert&rdquo; to verify delivery.
                 </div>
               ) : (
-                <div className="mt-4 max-h-[440px] space-y-2 overflow-y-auto">
+                <div className="mt-4 max-h-[480px] space-y-2 overflow-y-auto">
                   {waLogs.map((entry) => (
                     <div
                       key={entry.id}
