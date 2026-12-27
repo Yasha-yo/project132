@@ -1,0 +1,1258 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const firebaseConfigRaw = fs.readFileSync(
+  path.join(__dirname, 'firebase-applet-config.json'),
+  'utf-8'
+);
+const firebaseConfig = JSON.parse(firebaseConfigRaw) as { projectId: string };
+const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+
+// -----------------------------------------------------------------------------
+// Data Types (Node 22 strip-types compatible)
+// -----------------------------------------------------------------------------
+export interface ServerVisitEvent {
+  id: string;
+  sessionId: string;
+  visitorType: 'guest' | 'client';
+  visitorUid: string;
+  eventType:
+    | 'page_visit'
+    | 'recommendations_generated'
+    | 'condition_inspected'
+    | 'client_registered';
+  focusArea: string;
+  conditionId: string;
+  deviceType: 'desktop' | 'mobile' | 'tablet';
+  referrerHost: string;
+  createdAtIso: string;
+}
+
+export interface ServerLeadMessage {
+  id: string;
+  leadId: string;
+  senderUid: string;
+  senderRole: 'admin' | 'client';
+  senderName: string;
+  body: string;
+  deliveryChannel: 'portal' | 'email_logged';
+  createdAtIso: string;
+}
+
+export interface ServerLead {
+  id: string;
+  clientUid: string;
+  clientEmail: string;
+  visitorSessionId: string;
+  pathType: 'direct' | 'guided';
+  primaryArea: string;
+  areas: string[];
+  format: 'online' | 'in-person' | 'unsure' | 'partnership';
+  clientName: string;
+  contactValue: string;
+  location: string;
+  painType: string;
+  painTrigger: string;
+  painDuration: string;
+  clientNote: string;
+  recommendationSummary: string;
+  status: 'new' | 'in_review' | 'replied' | 'scheduled' | 'archived';
+  adminNotes: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+  messages: ServerLeadMessage[];
+}
+
+export interface ServerPostureProgressEntry {
+  id: string;
+  clientUid: string;
+  authorRole: 'admin' | 'client';
+  authorName: string;
+  alignmentScore: number;
+  headOffsetMm: number;
+  shoulderTiltDeg: number;
+  pelvicTiltDeg: number;
+  painLevel: number;
+  phase:
+    | 'assessment'
+    | 'decompression'
+    | 'joint_stacking'
+    | 'maintenance';
+  summary: string;
+  exercises: string[];
+  completedExercisesCount: number;
+  createdAtIso: string;
+}
+
+export interface PublicClientProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoUrl: string;
+  primaryConcern: string;
+  goalNote: string;
+  joinedAtIso: string;
+  lastSeenAtIso: string;
+}
+
+export interface ServerClientAccount extends PublicClientProfile {
+  passwordCredential?: {
+    saltHex: string;
+    scryptHashHex: string;
+  };
+}
+
+interface AdminCredentialHash {
+  username: string;
+  saltHex: string;
+  scryptHashHex: string;
+  claimedAtIso: string;
+}
+
+interface PracticeServerStore {
+  adminCred: AdminCredentialHash | null;
+  visits: ServerVisitEvent[];
+  leads: ServerLead[];
+  clients: Record<string, ServerClientAccount>;
+  progressByClient: Record<string, ServerPostureProgressEntry[]>;
+}
+
+const STORE_DIR = path.join(__dirname, '.data');
+const STORE_PATH = path.join(STORE_DIR, 'practice_store.json');
+
+function toPublicClientProfile(acc: ServerClientAccount): PublicClientProfile {
+  return {
+    uid: acc.uid,
+    email: acc.email,
+    displayName: acc.displayName,
+    photoUrl: acc.photoUrl,
+    primaryConcern: acc.primaryConcern,
+    goalNote: acc.goalNote,
+    joinedAtIso: acc.joinedAtIso,
+    lastSeenAtIso: acc.lastSeenAtIso,
+  };
+}
+
+function loadStore(): PracticeServerStore {
+  try {
+    if (fs.existsSync(STORE_PATH)) {
+      const parsed = JSON.parse(
+        fs.readFileSync(STORE_PATH, 'utf-8')
+      ) as Partial<PracticeServerStore>;
+      return {
+        adminCred: parsed.adminCred ?? null,
+        visits: Array.isArray(parsed.visits) ? parsed.visits.slice(-1500) : [],
+        leads: Array.isArray(parsed.leads) ? parsed.leads.slice(-500) : [],
+        clients:
+          parsed.clients && typeof parsed.clients === 'object'
+            ? parsed.clients
+            : {},
+        progressByClient:
+          parsed.progressByClient &&
+          typeof parsed.progressByClient === 'object'
+            ? parsed.progressByClient
+            : {},
+      };
+    }
+  } catch {
+    // Fallback to clean empty store
+  }
+  return {
+    adminCred: null,
+    visits: [],
+    leads: [],
+    clients: {},
+    progressByClient: {},
+  };
+}
+
+const store: PracticeServerStore = loadStore();
+
+function saveStore(): void {
+  try {
+    if (!fs.existsSync(STORE_DIR)) {
+      fs.mkdirSync(STORE_DIR, { recursive: true, mode: 0o700 });
+    }
+    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+  } catch (err) {
+    console.warn('Could not persist practice store:', err);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Validation & Cryptographic Helpers
+// -----------------------------------------------------------------------------
+function clampString(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  return val.trim().slice(0, maxLen);
+}
+
+function clampNumber(
+  val: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  const num = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num * 10) / 10));
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+const VALID_AREAS = new Set([
+  'none',
+  'neck-jaw',
+  'uneven-shoulders',
+  'upper-back',
+  'breath-ribcage',
+  'lower-back',
+  'hips-pelvis',
+  'knees-thighs',
+  'ankles-gait',
+]);
+
+const VALID_CONDITIONS = new Set([
+  'none',
+  'hyperkyphosis',
+  'scoliosis',
+  'hyperlordosis',
+  'cervical_kyphosis',
+]);
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf-8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf-8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function deriveScryptHex(password: string, saltHex: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(
+      password,
+      Buffer.from(saltHex, 'hex'),
+      64,
+      (err, derivedKey) => {
+        if (err) reject(err);
+        else resolve(derivedKey.toString('hex'));
+      }
+    );
+  });
+}
+
+const DUMMY_SALT_HEX = crypto.randomBytes(16).toString('hex');
+
+// In-memory Session Tokens (never persisted to disk or localStorage)
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const CLIENT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+const adminSessions = new Map<
+  string,
+  { username: string; expiresAt: number }
+>();
+
+const clientSessions = new Map<
+  string,
+  { uid: string; email: string; name: string; expiresAt: number }
+>();
+
+// Per-IP brute-force & registration rate limiter
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+function checkAuthRateLimit(ip: string, maxPerMinute = 12): boolean {
+  const now = Date.now();
+  const entry = authAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    authAttempts.set(ip, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= maxPerMinute;
+}
+
+function issueAdminSession(username: string): string {
+  const token = crypto.randomBytes(32).toString('hex');
+  adminSessions.set(token, {
+    username,
+    expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+  });
+  return token;
+}
+
+function issueClientSession(uid: string, email: string, name: string): string {
+  const token = `cli_${crypto.randomBytes(32).toString('hex')}`;
+  clientSessions.set(token, {
+    uid,
+    email,
+    name,
+    expiresAt: Date.now() + CLIENT_SESSION_TTL_MS,
+  });
+  return token;
+}
+
+function requireAdminAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Administrator sign-in required.' });
+    return;
+  }
+  const token = header.slice(7).trim();
+  const session = adminSessions.get(token);
+  if (!session || Date.now() > session.expiresAt) {
+    if (session) adminSessions.delete(token);
+    res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    return;
+  }
+  next();
+}
+
+// -----------------------------------------------------------------------------
+// Client Session & Firebase Google ID Token RS256 Verification
+// -----------------------------------------------------------------------------
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedCerts: Record<string, string> | null = null;
+let certsExpiresAt = 0;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedCerts && now < certsExpiresAt) {
+    return cachedCerts;
+  }
+  const resp = await fetch(GOOGLE_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error('Unable to fetch public certificates.');
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedCerts = certs;
+  certsExpiresAt = now + maxAgeSec * 1000;
+  return certs;
+}
+
+interface VerifiedClientIdentity {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  name: string;
+  picture: string;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<VerifiedClientIdentity | null> {
+  try {
+    const parts = idToken.split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+
+    const header = JSON.parse(
+      Buffer.from(headerB64, 'base64url').toString('utf-8')
+    ) as { alg?: string; kid?: string };
+    if (header.alg !== 'RS256' || !header.kid) return null;
+
+    const payload = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf-8')
+    ) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      picture?: string;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== FIREBASE_PROJECT_ID ||
+      payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
+      !payload.sub ||
+      typeof payload.exp !== 'number' ||
+      payload.exp < nowSec - 30 ||
+      payload.email_verified !== true
+    ) {
+      return null;
+    }
+
+    const certs = await getGooglePublicCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigValid = verifier.verify(
+      certPem,
+      Buffer.from(sigB64, 'base64url')
+    );
+    if (!sigValid) return null;
+
+    return {
+      uid: payload.sub,
+      email: clampString(payload.email || '', 160),
+      emailVerified: true,
+      name: clampString(payload.name || 'Client', 100) || 'Client',
+      picture: clampString(payload.picture || '', 400),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveOptionalClientFromHeader(
+  authHeader: string
+): Promise<VerifiedClientIdentity | null> {
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const rawToken = authHeader.slice(7).trim();
+  if (!rawToken) return null;
+
+  if (rawToken.startsWith('cli_')) {
+    const sess = clientSessions.get(rawToken);
+    if (!sess || Date.now() > sess.expiresAt) {
+      if (sess) clientSessions.delete(rawToken);
+      return null;
+    }
+    const acc = store.clients[sess.uid];
+    return {
+      uid: sess.uid,
+      email: acc?.email || sess.email,
+      emailVerified: false,
+      name: acc?.displayName || sess.name,
+      picture: acc?.photoUrl || '',
+    };
+  }
+
+  return verifyFirebaseIdToken(rawToken);
+}
+
+async function authenticateClientRequest(
+  req: Request,
+  res: Response
+): Promise<VerifiedClientIdentity | null> {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Client authentication required.' });
+    return null;
+  }
+  const verified = await resolveOptionalClientFromHeader(header);
+  if (!verified) {
+    res.status(401).json({ error: 'Invalid or expired client session.' });
+    return null;
+  }
+  return verified;
+}
+
+function seedBaselineProgressIfMissing(uid: string, displayName: string): void {
+  if (store.progressByClient[uid]) return;
+  store.progressByClient[uid] = [
+    {
+      id: `prog_init_${crypto.randomBytes(4).toString('hex')}`,
+      clientUid: uid,
+      authorRole: 'client',
+      authorName: displayName,
+      alignmentScore: 55,
+      headOffsetMm: 24,
+      shoulderTiltDeg: 3.5,
+      pelvicTiltDeg: 14,
+      painLevel: 5,
+      phase: 'assessment',
+      summary:
+        'Account registered. Awaiting initial 4-angle Postural Fingerprint review from Eli.',
+      exercises: [
+        'Supine 90/90 calm diaphragmatic rib expansion — 5 slow breaths',
+        'Natural hip-height standing awareness check (unforced)',
+      ],
+      completedExercisesCount: 0,
+      createdAtIso: new Date().toISOString(),
+    },
+  ];
+}
+
+// -----------------------------------------------------------------------------
+// Express Server & API Routes
+// -----------------------------------------------------------------------------
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 'loopback');
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=()'
+    );
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '128kb' }));
+
+  // 1. Admin Auth Status (No configuration source leak), First-Run Claim Setup, Login & Logout
+  app.get('/api/admin/auth-status', (_req, res) => {
+    const envPwd = (process.env.ADMIN_PASSWORD || '').trim();
+    const configured = envPwd.length > 0 || Boolean(store.adminCred);
+    res.json({ configured });
+  });
+
+  app.post('/api/admin/setup', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkAuthRateLimit(ip, 10)) {
+      res.status(429).json({
+        error: 'Too many attempts. Please wait a minute and try again.',
+      });
+      return;
+    }
+
+    const envPwd = (process.env.ADMIN_PASSWORD || '').trim();
+    if (envPwd.length > 0 || store.adminCred) {
+      res.status(403).json({
+        error: 'Administrator credentials are already configured.',
+      });
+      return;
+    }
+    const username = clampString(req.body?.username, 64);
+    const password =
+      typeof req.body?.password === 'string'
+        ? req.body.password.slice(0, 128)
+        : '';
+    if (username.length < 3 || password.length < 4) {
+      res.status(400).json({
+        error:
+          'Login must be at least 3 characters and password at least 4 characters.',
+      });
+      return;
+    }
+
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const scryptHashHex = await deriveScryptHex(password, saltHex);
+    store.adminCred = {
+      username,
+      saltHex,
+      scryptHashHex,
+      claimedAtIso: new Date().toISOString(),
+    };
+    saveStore();
+
+    const token = issueAdminSession(username);
+    res.json({ token, username });
+  });
+
+  app.post('/api/admin/login', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkAuthRateLimit(ip, 12)) {
+      res.status(429).json({
+        error: 'Too many sign-in attempts. Please wait a minute and try again.',
+      });
+      return;
+    }
+
+    const username = clampString(req.body?.username, 64);
+    const password =
+      typeof req.body?.password === 'string'
+        ? req.body.password.slice(0, 128)
+        : '';
+    if (!username || !password) {
+      res.status(400).json({ error: 'Enter both login and password.' });
+      return;
+    }
+
+    const envPwd = (process.env.ADMIN_PASSWORD || '').trim();
+    const envUser = (process.env.ADMIN_USERNAME || '').trim() || 'admin';
+
+    if (envPwd.length > 0) {
+      const userOk = safeEqualStrings(username, envUser);
+      const passOk = safeEqualStrings(password, envPwd);
+      if (!userOk || !passOk) {
+        res.status(401).json({ error: 'Invalid login or password.' });
+        return;
+      }
+      const token = issueAdminSession(envUser);
+      res.json({ token, username: envUser });
+      return;
+    }
+
+    if (!store.adminCred) {
+      res.status(409).json({
+        error: 'Administrator credentials are not initialized yet.',
+      });
+      return;
+    }
+
+    const userOk = safeEqualStrings(username, store.adminCred.username);
+    const candidateHex = await deriveScryptHex(
+      password,
+      store.adminCred.saltHex
+    );
+    const passOk = crypto.timingSafeEqual(
+      Buffer.from(candidateHex, 'hex'),
+      Buffer.from(store.adminCred.scryptHashHex, 'hex')
+    );
+
+    if (!userOk || !passOk) {
+      res.status(401).json({ error: 'Invalid login or password.' });
+      return;
+    }
+
+    const token = issueAdminSession(store.adminCred.username);
+    res.json({ token, username: store.adminCred.username });
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    const header = req.headers.authorization || '';
+    if (header.startsWith('Bearer ')) {
+      adminSessions.delete(header.slice(7).trim());
+    }
+    res.json({ ok: true });
+  });
+
+  // 2. Direct Email & Password Client Registration / Sign-In / Sign-Out
+  app.post('/api/client/register', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkAuthRateLimit(ip, 10)) {
+      res.status(429).json({
+        error: 'Too many attempts. Please wait a minute and try again.',
+      });
+      return;
+    }
+
+    const displayName = clampString(req.body?.displayName, 100);
+    const email = clampString(req.body?.email, 160).toLowerCase();
+    const password =
+      typeof req.body?.password === 'string'
+        ? req.body.password.slice(0, 128)
+        : '';
+
+    if (displayName.length < 1) {
+      res.status(400).json({ error: 'Please enter your name.' });
+      return;
+    }
+    if (!EMAIL_RE.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({
+        error: 'Password must be at least 6 characters.',
+      });
+      return;
+    }
+
+    const existing = Object.values(store.clients).find(
+      (c) => c.email.toLowerCase() === email && c.passwordCredential
+    );
+    if (existing) {
+      res.status(409).json({
+        error: 'An account with this email already exists. Please sign in.',
+      });
+      return;
+    }
+
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const scryptHashHex = await deriveScryptHex(password, saltHex);
+    const nowIso = new Date().toISOString();
+    const uid = `cli_${crypto.randomBytes(10).toString('hex')}`;
+
+    const newClient: ServerClientAccount = {
+      uid,
+      email,
+      displayName,
+      photoUrl: '',
+      primaryConcern: 'lower-back',
+      goalNote:
+        'Restore effortless spinal alignment and reduce daily muscular tension.',
+      joinedAtIso: nowIso,
+      lastSeenAtIso: nowIso,
+      passwordCredential: {
+        saltHex,
+        scryptHashHex,
+      },
+    };
+
+    store.clients[uid] = newClient;
+    seedBaselineProgressIfMissing(uid, displayName);
+    saveStore();
+
+    const token = issueClientSession(uid, email, displayName);
+    res.json({
+      token,
+      profile: toPublicClientProfile(newClient),
+    });
+  });
+
+  app.post('/api/client/login', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkAuthRateLimit(ip, 12)) {
+      res.status(429).json({
+        error: 'Too many sign-in attempts. Please wait a minute and try again.',
+      });
+      return;
+    }
+
+    const email = clampString(req.body?.email, 160).toLowerCase();
+    const password =
+      typeof req.body?.password === 'string'
+        ? req.body.password.slice(0, 128)
+        : '';
+
+    if (!EMAIL_RE.test(email) || !password) {
+      res.status(400).json({ error: 'Enter your email and password.' });
+      return;
+    }
+
+    const account = Object.values(store.clients).find(
+      (c) => c.email.toLowerCase() === email && c.passwordCredential
+    );
+
+    if (!account || !account.passwordCredential) {
+      await deriveScryptHex(password, DUMMY_SALT_HEX);
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const candidateHex = await deriveScryptHex(
+      password,
+      account.passwordCredential.saltHex
+    );
+    const passOk = crypto.timingSafeEqual(
+      Buffer.from(candidateHex, 'hex'),
+      Buffer.from(account.passwordCredential.scryptHashHex, 'hex')
+    );
+
+    if (!passOk) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    account.lastSeenAtIso = new Date().toISOString();
+    saveStore();
+
+    const token = issueClientSession(
+      account.uid,
+      account.email,
+      account.displayName
+    );
+    res.json({
+      token,
+      profile: toPublicClientProfile(account),
+    });
+  });
+
+  app.post('/api/client/logout', (req, res) => {
+    const header = req.headers.authorization || '';
+    if (header.startsWith('Bearer ')) {
+      const tok = header.slice(7).trim();
+      if (tok.startsWith('cli_')) {
+        clientSessions.delete(tok);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  // 3. Public Consent-Aware Visit & Funnel Telemetry
+  app.post('/api/telemetry/event', (req, res) => {
+    const sessionId =
+      clampString(req.body?.sessionId, 64).replace(/[^a-zA-Z0-9_-]/g, '') ||
+      'sess_anon';
+    const visitorType =
+      req.body?.visitorType === 'client' ? 'client' : 'guest';
+    const visitorUid =
+      visitorType === 'client'
+        ? clampString(req.body?.visitorUid, 128).replace(
+            /[^a-zA-Z0-9_-]/g,
+            ''
+          ) || 'guest'
+        : 'guest';
+    const rawEventType = clampString(req.body?.eventType, 32);
+    const eventType: ServerVisitEvent['eventType'] =
+      rawEventType === 'recommendations_generated' ||
+      rawEventType === 'condition_inspected' ||
+      rawEventType === 'client_registered'
+        ? rawEventType
+        : 'page_visit';
+
+    const rawArea = clampString(req.body?.focusArea, 32) || 'none';
+    const focusArea = VALID_AREAS.has(rawArea) ? rawArea : 'none';
+
+    const rawCondition = clampString(req.body?.conditionId, 32) || 'none';
+    const conditionId = VALID_CONDITIONS.has(rawCondition)
+      ? rawCondition
+      : 'none';
+
+    const rawDevice = clampString(req.body?.deviceType, 12);
+    const deviceType: ServerVisitEvent['deviceType'] =
+      rawDevice === 'mobile' || rawDevice === 'tablet' ? rawDevice : 'desktop';
+
+    const referrerHost = clampString(req.body?.referrerHost, 120) || 'direct';
+
+    const evt: ServerVisitEvent = {
+      id: `vis_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      sessionId,
+      visitorType,
+      visitorUid,
+      eventType,
+      focusArea,
+      conditionId,
+      deviceType,
+      referrerHost,
+      createdAtIso: new Date().toISOString(),
+    };
+
+    store.visits.push(evt);
+    if (store.visits.length > 1500) {
+      store.visits.splice(0, store.visits.length - 1500);
+    }
+    saveStore();
+    res.json({ ok: true });
+  });
+
+  // 4. Public / Signed-In Client Lead Submission
+  app.post('/api/leads', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const verifiedUser = await resolveOptionalClientFromHeader(authHeader);
+
+    const clientName = clampString(req.body?.clientName, 100);
+    const contactValue = clampString(req.body?.contactValue, 160);
+    if (!clientName || contactValue.length < 3) {
+      res.status(400).json({ error: 'Name and contact details are required.' });
+      return;
+    }
+
+    const rawAreas: unknown[] = Array.isArray(req.body?.areas)
+      ? req.body.areas
+      : [];
+    const areas: string[] = Array.from(
+      new Set<string>(
+        rawAreas
+          .map((a: unknown) => clampString(a, 32))
+          .filter((a: string) => VALID_AREAS.has(a) && a !== 'none')
+      )
+    ).slice(0, 8);
+    const rawPrimary = clampString(req.body?.primaryArea, 32);
+    const primaryArea: string =
+      VALID_AREAS.has(rawPrimary) && rawPrimary !== 'none'
+        ? rawPrimary
+        : areas[0] || 'lower-back';
+    if (areas.length === 0) areas.push(primaryArea);
+
+    const nowIso = new Date().toISOString();
+    const leadId = `lead_${Date.now().toString(36)}_${crypto
+      .randomBytes(6)
+      .toString('hex')}`;
+
+    const lead: ServerLead = {
+      id: leadId,
+      clientUid: verifiedUser ? verifiedUser.uid : 'guest',
+      clientEmail: verifiedUser ? verifiedUser.email : '',
+      visitorSessionId:
+        clampString(req.body?.visitorSessionId, 64).replace(
+          /[^a-zA-Z0-9_-]/g,
+          ''
+        ) || 'sess_default',
+      pathType: req.body?.pathType === 'guided' ? 'guided' : 'direct',
+      primaryArea,
+      areas,
+      format:
+        req.body?.format === 'in-person' ||
+        req.body?.format === 'unsure' ||
+        req.body?.format === 'partnership'
+          ? req.body.format
+          : 'online',
+      clientName,
+      contactValue,
+      location: clampString(req.body?.location, 120),
+      painType: clampString(req.body?.painType, 24) || 'unspecified',
+      painTrigger: clampString(req.body?.painTrigger, 24) || 'unspecified',
+      painDuration: clampString(req.body?.painDuration, 20) || 'unspecified',
+      clientNote: clampString(req.body?.clientNote, 1500),
+      recommendationSummary: clampString(
+        req.body?.recommendationSummary,
+        1800
+      ),
+      status: 'new',
+      adminNotes: '',
+      createdAtIso: nowIso,
+      updatedAtIso: nowIso,
+      messages: [],
+    };
+
+    store.leads.unshift(lead);
+    if (store.leads.length > 500) store.leads.length = 500;
+    saveStore();
+    res.json({ id: lead.id });
+  });
+
+  // 5. Authenticated Client Personal Progress Cabinet Endpoints
+  app.post('/api/client/sync', async (req, res) => {
+    const client = await authenticateClientRequest(req, res);
+    if (!client) return;
+
+    const nowIso = new Date().toISOString();
+    const existing = store.clients[client.uid];
+    const primaryConcernRaw = clampString(req.body?.primaryConcern, 64);
+    const primaryConcern =
+      (VALID_AREAS.has(primaryConcernRaw) && primaryConcernRaw !== 'none'
+        ? primaryConcernRaw
+        : '') ||
+      existing?.primaryConcern ||
+      'lower-back';
+    const goalNote =
+      typeof req.body?.goalNote === 'string'
+        ? clampString(req.body.goalNote, 400)
+        : existing?.goalNote ||
+          'Restore effortless spinal alignment and reduce daily muscular tension.';
+
+    store.clients[client.uid] = {
+      uid: client.uid,
+      email: client.email,
+      displayName:
+        clampString(req.body?.displayName, 100) ||
+        existing?.displayName ||
+        client.name,
+      photoUrl: client.picture || existing?.photoUrl || '',
+      primaryConcern,
+      goalNote,
+      joinedAtIso: existing?.joinedAtIso || nowIso,
+      lastSeenAtIso: nowIso,
+      passwordCredential: existing?.passwordCredential,
+    };
+
+    seedBaselineProgressIfMissing(
+      client.uid,
+      store.clients[client.uid].displayName
+    );
+    saveStore();
+
+    const ownLeads = store.leads.filter(
+      (l) =>
+        l.clientUid === client.uid ||
+        (client.emailVerified &&
+          l.clientUid === 'guest' &&
+          client.email &&
+          l.contactValue.toLowerCase() === client.email.toLowerCase())
+    );
+
+    res.json({
+      profile: toPublicClientProfile(store.clients[client.uid]),
+      progress: store.progressByClient[client.uid] || [],
+      leads: ownLeads,
+    });
+  });
+
+  app.post('/api/client/check-in', async (req, res) => {
+    const client = await authenticateClientRequest(req, res);
+    if (!client) return;
+
+    const list = store.progressByClient[client.uid] || [];
+    const latest = list[0];
+    const painLevel = clampNumber(req.body?.painLevel, 0, 10, 4);
+    const completedExercisesCount = clampNumber(
+      req.body?.completedExercisesCount,
+      0,
+      10,
+      1
+    );
+    const summary =
+      clampString(req.body?.summary, 800) ||
+      'Completed daily posture check-in.';
+
+    const entry: ServerPostureProgressEntry = {
+      id: `prog_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      clientUid: client.uid,
+      authorRole: 'client',
+      authorName: store.clients[client.uid]?.displayName || client.name,
+      alignmentScore: latest ? latest.alignmentScore : 58,
+      headOffsetMm: latest ? latest.headOffsetMm : 22,
+      shoulderTiltDeg: latest ? latest.shoulderTiltDeg : 3,
+      pelvicTiltDeg: latest ? latest.pelvicTiltDeg : 13,
+      painLevel,
+      phase: latest ? latest.phase : 'assessment',
+      summary,
+      exercises: latest ? latest.exercises : [],
+      completedExercisesCount,
+      createdAtIso: new Date().toISOString(),
+    };
+
+    store.progressByClient[client.uid] = [entry, ...list].slice(0, 80);
+    if (store.clients[client.uid]) {
+      store.clients[client.uid].lastSeenAtIso = entry.createdAtIso;
+    }
+    saveStore();
+    res.json({ entry, progress: store.progressByClient[client.uid] });
+  });
+
+  app.post('/api/client/leads/:leadId/messages', async (req, res) => {
+    const client = await authenticateClientRequest(req, res);
+    if (!client) return;
+
+    const lead = store.leads.find((l) => l.id === req.params.leadId);
+    const ownsLead =
+      lead !== undefined &&
+      (lead.clientUid === client.uid ||
+        (client.emailVerified &&
+          lead.clientUid === 'guest' &&
+          Boolean(client.email) &&
+          lead.contactValue.toLowerCase() === client.email.toLowerCase()));
+    if (!lead || !ownsLead) {
+      res.status(404).json({ error: 'Inquiry thread not found.' });
+      return;
+    }
+    const body = clampString(req.body?.body, 2000);
+    if (!body) {
+      res.status(400).json({ error: 'Message cannot be empty.' });
+      return;
+    }
+
+    const msg: ServerLeadMessage = {
+      id: `msg_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      leadId: lead.id,
+      senderUid: client.uid,
+      senderRole: 'client',
+      senderName: store.clients[client.uid]?.displayName || client.name,
+      body,
+      deliveryChannel: 'portal',
+      createdAtIso: new Date().toISOString(),
+    };
+    lead.messages.push(msg);
+    lead.updatedAtIso = msg.createdAtIso;
+    saveStore();
+    res.json({ message: msg });
+  });
+
+  app.get('/api/client/export', async (req, res) => {
+    const client = await authenticateClientRequest(req, res);
+    if (!client) return;
+
+    const ownLeads = store.leads.filter(
+      (l) =>
+        l.clientUid === client.uid ||
+        (client.emailVerified &&
+          l.clientUid === 'guest' &&
+          client.email &&
+          l.contactValue.toLowerCase() === client.email.toLowerCase())
+    );
+    const acc = store.clients[client.uid];
+    res.json({
+      exportedAtIso: new Date().toISOString(),
+      controller: 'Eli Z. Goetter — Personalized Neuromuscular Therapy',
+      profile: acc ? toPublicClientProfile(acc) : null,
+      progressHistory: store.progressByClient[client.uid] || [],
+      inquiries: ownLeads,
+    });
+  });
+
+  app.delete('/api/client/account', async (req, res) => {
+    const client = await authenticateClientRequest(req, res);
+    if (!client) return;
+
+    delete store.clients[client.uid];
+    delete store.progressByClient[client.uid];
+    store.leads = store.leads.filter((l) => l.clientUid !== client.uid);
+    for (const [tok, sess] of clientSessions.entries()) {
+      if (sess.uid === client.uid) {
+        clientSessions.delete(tok);
+      }
+    }
+    saveStore();
+    res.json({ ok: true });
+  });
+
+  // 6. Protected Admin CRM, Visit Analytics & Posture Progress Sender Endpoints
+  app.get('/api/admin/dashboard', requireAdminAuth, (_req, res) => {
+    const clientList = Object.values(store.clients)
+      .map(toPublicClientProfile)
+      .sort((a, b) => b.lastSeenAtIso.localeCompare(a.lastSeenAtIso));
+    res.json({
+      visits: store.visits.slice().reverse(),
+      leads: store.leads,
+      clients: clientList,
+      progressByClient: store.progressByClient,
+    });
+  });
+
+  app.patch('/api/admin/leads/:leadId', requireAdminAuth, (req, res) => {
+    const lead = store.leads.find((l) => l.id === req.params.leadId);
+    if (!lead) {
+      res.status(404).json({ error: 'Inquiry not found.' });
+      return;
+    }
+    const rawStatus = clampString(req.body?.status, 16);
+    if (
+      rawStatus === 'new' ||
+      rawStatus === 'in_review' ||
+      rawStatus === 'replied' ||
+      rawStatus === 'scheduled' ||
+      rawStatus === 'archived'
+    ) {
+      lead.status = rawStatus;
+    }
+    if (typeof req.body?.adminNotes === 'string') {
+      lead.adminNotes = clampString(req.body.adminNotes, 2000);
+    }
+    lead.updatedAtIso = new Date().toISOString();
+    saveStore();
+    res.json({ lead });
+  });
+
+  app.delete('/api/admin/leads/:leadId', requireAdminAuth, (req, res) => {
+    store.leads = store.leads.filter((l) => l.id !== req.params.leadId);
+    saveStore();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/leads/:leadId/messages', requireAdminAuth, (req, res) => {
+    const lead = store.leads.find((l) => l.id === req.params.leadId);
+    if (!lead) {
+      res.status(404).json({ error: 'Inquiry not found.' });
+      return;
+    }
+    const body = clampString(req.body?.body, 2000);
+    if (!body) {
+      res.status(400).json({ error: 'Reply body required.' });
+      return;
+    }
+    const channel =
+      req.body?.deliveryChannel === 'email_logged' ? 'email_logged' : 'portal';
+
+    const msg: ServerLeadMessage = {
+      id: `msg_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      leadId: lead.id,
+      senderUid: 'admin_eli',
+      senderRole: 'admin',
+      senderName: 'Eli Z. Goetter',
+      body,
+      deliveryChannel: channel,
+      createdAtIso: new Date().toISOString(),
+    };
+    lead.messages.push(msg);
+    if (lead.status === 'new' || lead.status === 'in_review') {
+      lead.status = 'replied';
+    }
+    lead.updatedAtIso = msg.createdAtIso;
+    saveStore();
+    res.json({ message: msg, lead });
+  });
+
+  app.post(
+    '/api/admin/clients/:clientUid/progress',
+    requireAdminAuth,
+    (req, res) => {
+      const targetUid = clampString(req.params.clientUid, 128);
+      if (!store.clients[targetUid]) {
+        res.status(404).json({ error: 'Registered client not found.' });
+        return;
+      }
+
+      const alignmentScore = clampNumber(req.body?.alignmentScore, 0, 100, 72);
+      const headOffsetMm = clampNumber(req.body?.headOffsetMm, 0, 80, 14);
+      const shoulderTiltDeg = clampNumber(
+        req.body?.shoulderTiltDeg,
+        0,
+        25,
+        1.8
+      );
+      const pelvicTiltDeg = clampNumber(req.body?.pelvicTiltDeg, 0, 35, 9);
+      const painLevel = clampNumber(req.body?.painLevel, 0, 10, 3);
+
+      const rawPhase = clampString(req.body?.phase, 24);
+      const phase: ServerPostureProgressEntry['phase'] =
+        rawPhase === 'decompression' ||
+        rawPhase === 'joint_stacking' ||
+        rawPhase === 'maintenance'
+          ? rawPhase
+          : 'assessment';
+
+      const summary = clampString(req.body?.summary, 1200);
+      if (!summary) {
+        res.status(400).json({
+          error:
+            'Please enter a brief clinical progress summary for the client.',
+        });
+        return;
+      }
+
+      const rawExercises = Array.isArray(req.body?.exercises)
+        ? req.body.exercises
+        : [];
+      const exercises = rawExercises
+        .map((ex: unknown) => clampString(ex, 220))
+        .filter((ex: string) => ex.length > 0)
+        .slice(0, 6);
+
+      const entry: ServerPostureProgressEntry = {
+        id: `prog_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+        clientUid: targetUid,
+        authorRole: 'admin',
+        authorName: 'Eli Z. Goetter',
+        alignmentScore,
+        headOffsetMm,
+        shoulderTiltDeg,
+        pelvicTiltDeg,
+        painLevel,
+        phase,
+        summary,
+        exercises,
+        completedExercisesCount: 0,
+        createdAtIso: new Date().toISOString(),
+      };
+
+      const existing = store.progressByClient[targetUid] || [];
+      store.progressByClient[targetUid] = [entry, ...existing].slice(0, 80);
+      saveStore();
+      res.json({
+        entry,
+        progress: store.progressByClient[targetUid],
+      });
+    }
+  );
+
+  // Return clean 404 JSON for unknown /api/* endpoints
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint not found.' });
+  });
+
+  // Vite middleware for development / Static dist serving for production
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(__dirname, 'dist');
+    app.use(express.static(distPath, { dotfiles: 'deny' }));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT) || 3000;
+  const HOST = process.env.HOST || '0.0.0.0';
+  app.listen(PORT, HOST, () => {
+    console.log(`Server running on http://${HOST}:${PORT}`);
+  });
+}
+
+void startServer();

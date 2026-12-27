@@ -1,0 +1,529 @@
+{
+  "entities": {
+    "Lead": {
+      "title": "Lead",
+      "description": "Client symptom inquiry or guided posture & pain assessment profile submitted from the landing page widget.",
+      "type": "object",
+      "properties": {
+        "clientUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of signed-in client, or 'guest' for unauthenticated website visitor.",
+          "minLength": 5,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visitorSessionId": {
+          "type": "string",
+          "description": "Browser session identifier correlating visit funnel and guest submission.",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pathType": {
+          "type": "string",
+          "description": "Whether client chose direct specialist contact or guided pain profiler recommendations.",
+          "enum": ["direct", "guided"],
+          "minLength": 6,
+          "maxLength": 16
+        },
+        "primaryArea": {
+          "type": "string",
+          "description": "Primary bothering body region selected first by the client.",
+          "enum": [
+            "neck-jaw",
+            "uneven-shoulders",
+            "upper-back",
+            "breath-ribcage",
+            "lower-back",
+            "hips-pelvis",
+            "knees-thighs",
+            "ankles-gait"
+          ],
+          "minLength": 8,
+          "maxLength": 32
+        },
+        "areas": {
+          "type": "array",
+          "description": "Bounded list (1 to 8) of bothering body area IDs."
+        },
+        "format": {
+          "type": "string",
+          "description": "Preferred consultation format.",
+          "enum": ["online", "in-person", "unsure", "partnership"],
+          "minLength": 6,
+          "maxLength": 16
+        },
+        "clientName": {
+          "type": "string",
+          "description": "Client display name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "contactValue": {
+          "type": "string",
+          "description": "Client email address, phone, or WhatsApp handle.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "location": {
+          "type": "string",
+          "description": "Optional city, country, or time zone.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "painType": {
+          "type": "string",
+          "description": "Guided profiler discomfort character (or 'unspecified' for direct contact).",
+          "enum": [
+            "unspecified",
+            "stiffness",
+            "aching_load",
+            "asymmetry_pull",
+            "restricted_motion",
+            "sharp_acute"
+          ],
+          "minLength": 9,
+          "maxLength": 24
+        },
+        "painTrigger": {
+          "type": "string",
+          "description": "When the discomfort is most noticeable.",
+          "enum": [
+            "unspecified",
+            "desk_work",
+            "standing_walking",
+            "morning_stiffness",
+            "sport_training",
+            "old_injury"
+          ],
+          "minLength": 9,
+          "maxLength": 24
+        },
+        "painDuration": {
+          "type": "string",
+          "description": "How long the issue has been bothering the client.",
+          "enum": ["unspecified", "days", "weeks", "months_years"],
+          "minLength": 4,
+          "maxLength": 20
+        },
+        "clientNote": {
+          "type": "string",
+          "description": "Free-text description of what is bothering the client.",
+          "minLength": 0,
+          "maxLength": 1500
+        },
+        "recommendationSummary": {
+          "type": "string",
+          "description": "Generated educational posture & movement recommendation summary shown to client.",
+          "minLength": 0,
+          "maxLength": 1800
+        },
+        "status": {
+          "type": "string",
+          "description": "CRM workflow status managed by admin.",
+          "enum": ["new", "in_review", "replied", "scheduled", "archived"],
+          "minLength": 3,
+          "maxLength": 16
+        },
+        "adminNotes": {
+          "type": "string",
+          "description": "Internal clinical and administrative notes (admin-editable only).",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "clientUid",
+        "visitorSessionId",
+        "pathType",
+        "primaryArea",
+        "areas",
+        "format",
+        "clientName",
+        "contactValue",
+        "location",
+        "painType",
+        "painTrigger",
+        "painDuration",
+        "clientNote",
+        "recommendationSummary",
+        "status",
+        "adminNotes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeadMessage": {
+      "title": "LeadMessage",
+      "description": "Direct message between Eli/Admin and a verified client within a lead inquiry thread.",
+      "type": "object",
+      "properties": {
+        "leadId": {
+          "type": "string",
+          "description": "Parent lead document ID.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of message author.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderRole": {
+          "type": "string",
+          "description": "Author role verified against RBAC or lead ownership.",
+          "enum": ["admin", "client"],
+          "minLength": 5,
+          "maxLength": 10
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Display name of sender.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "body": {
+          "type": "string",
+          "description": "Message text content.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "deliveryChannel": {
+          "type": "string",
+          "description": "Whether sent in portal thread or logged alongside email outreach.",
+          "enum": ["portal", "email_logged"],
+          "minLength": 6,
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of message."
+        }
+      },
+      "required": [
+        "leadId",
+        "senderUid",
+        "senderRole",
+        "senderName",
+        "body",
+        "deliveryChannel",
+        "createdAt"
+      ]
+    },
+    "VisitEvent": {
+      "title": "VisitEvent",
+      "description": "Append-only session visit, spinal deformity inspection, and recommendation telemetry event for admin analytics.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "description": "Per-tab visitor session ID.",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visitorType": {
+          "type": "string",
+          "description": "Whether visitor was an unauthenticated guest or signed-in client.",
+          "enum": ["guest", "client"],
+          "minLength": 5,
+          "maxLength": 10
+        },
+        "visitorUid": {
+          "type": "string",
+          "description": "Auth UID when signed in, or 'guest'.",
+          "minLength": 5,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventType": {
+          "type": "string",
+          "description": "Discrete session milestone.",
+          "enum": [
+            "page_visit",
+            "recommendations_generated",
+            "condition_inspected",
+            "client_registered"
+          ],
+          "minLength": 10,
+          "maxLength": 30
+        },
+        "focusArea": {
+          "type": "string",
+          "description": "Selected body region ID or 'none' on initial landing.",
+          "enum": [
+            "none",
+            "neck-jaw",
+            "uneven-shoulders",
+            "upper-back",
+            "breath-ribcage",
+            "lower-back",
+            "hips-pelvis",
+            "knees-thighs",
+            "ankles-gait"
+          ],
+          "minLength": 4,
+          "maxLength": 32
+        },
+        "deviceType": {
+          "type": "string",
+          "description": "Viewport class.",
+          "enum": ["desktop", "mobile", "tablet"],
+          "minLength": 6,
+          "maxLength": 10
+        },
+        "referrerHost": {
+          "type": "string",
+          "description": "Referrer hostname or 'direct'.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp."
+        }
+      },
+      "required": [
+        "sessionId",
+        "visitorType",
+        "visitorUid",
+        "eventType",
+        "focusArea",
+        "deviceType",
+        "referrerHost",
+        "createdAt"
+      ]
+    },
+    "ClientProfile": {
+      "title": "ClientProfile",
+      "description": "Google-registered client profile for personal posture alignment tracking.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of registered client.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified Google email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Client display name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "primaryConcern": {
+          "type": "string",
+          "description": "Primary anatomical focus area.",
+          "minLength": 4,
+          "maxLength": 64
+        },
+        "goalNote": {
+          "type": "string",
+          "description": "Personal posture or movement goal.",
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "primaryConcern",
+        "goalNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PostureProgressEntry": {
+      "title": "PostureProgressEntry",
+      "description": "Immutable posture alignment measurement or daily client check-in entry.",
+      "type": "object",
+      "properties": {
+        "clientUid": {
+          "type": "string",
+          "description": "Owning client Firebase Auth UID.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorRole": {
+          "type": "string",
+          "description": "Whether logged by specialist admin or client self-check.",
+          "enum": ["admin", "client"],
+          "minLength": 5,
+          "maxLength": 10
+        },
+        "authorName": {
+          "type": "string",
+          "description": "Author display name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "alignmentScore": {
+          "type": "number",
+          "description": "Postural alignment index from 0 to 100."
+        },
+        "headOffsetMm": {
+          "type": "number",
+          "description": "Forward head drift from plumb line in millimeters (0 to 80)."
+        },
+        "shoulderTiltDeg": {
+          "type": "number",
+          "description": "Coronal shoulder asymmetry angle in degrees (0 to 25)."
+        },
+        "pelvicTiltDeg": {
+          "type": "number",
+          "description": "Pelvic tilt angle in degrees (0 to 35)."
+        },
+        "painLevel": {
+          "type": "number",
+          "description": "Self-reported discomfort score from 0 to 10."
+        },
+        "phase": {
+          "type": "string",
+          "description": "Active clinical care phase.",
+          "enum": [
+            "assessment",
+            "decompression",
+            "joint_stacking",
+            "maintenance"
+          ],
+          "minLength": 10,
+          "maxLength": 20
+        },
+        "summary": {
+          "type": "string",
+          "description": "Clinical progress summary or client self-check note.",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "exercises": {
+          "type": "array",
+          "description": "Bounded list (0 to 6) of assigned daily corrective exercises."
+        },
+        "completedExercisesCount": {
+          "type": "number",
+          "description": "Completed exercises count (0 to 10)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp."
+        }
+      },
+      "required": [
+        "clientUid",
+        "authorRole",
+        "authorName",
+        "alignmentScore",
+        "headOffsetMm",
+        "shoulderTiltDeg",
+        "pelvicTiltDeg",
+        "painLevel",
+        "phase",
+        "summary",
+        "exercises",
+        "completedExercisesCount",
+        "createdAt"
+      ]
+    },
+    "AdminProfile": {
+      "title": "AdminProfile",
+      "description": "Delegated administrator entry allowing verified team members to access Firestore RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of delegated admin.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "description": "Admin email label for audit display.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "description": "Fixed RBAC role identifier.",
+          "enum": ["admin"],
+          "minLength": 5,
+          "maxLength": 10
+        },
+        "addedByUid": {
+          "type": "string",
+          "description": "UID of admin who granted access.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp."
+        }
+      },
+      "required": ["uid", "email", "role", "addedByUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/leads/{leadId}": {
+      "schema": "Lead",
+      "description": "Client inquiries and guided posture/pain profiles."
+    },
+    "/leads/{leadId}/messages/{messageId}": {
+      "schema": "LeadMessage",
+      "description": "Direct client-specialist reply thread and logged email communications."
+    },
+    "/visits/{visitId}": {
+      "schema": "VisitEvent",
+      "description": "Append-only visitor session, condition inspection, and recommendation funnel statistics."
+    },
+    "/client_profiles/{userId}": {
+      "schema": "ClientProfile",
+      "description": "Private Google-authenticated client profile for posture progress tracking."
+    },
+    "/client_profiles/{userId}/progress/{progressId}": {
+      "schema": "PostureProgressEntry",
+      "description": "Append-only posture alignment measurements and client daily check-ins."
+    },
+    "/admins/{adminUid}": {
+      "schema": "AdminProfile",
+      "description": "Trusted RBAC administrator registry."
+    }
+  }
+}

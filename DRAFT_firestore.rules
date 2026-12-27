@@ -1,0 +1,655 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1 Global Safety Net: Default-deny catch-all first
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Hardened Global Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() &&
+        request.auth.token.email in [
+          'yashayocomon@gmail.com',
+          'elizgoetter@gmail.com',
+          'goettereliaszion@gmail.com'
+        ];
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidBodyArea(area) {
+      return area is string &&
+        area.size() >= 8 &&
+        area.size() <= 32 &&
+        area in [
+          'neck-jaw',
+          'uneven-shoulders',
+          'upper-back',
+          'breath-ribcage',
+          'lower-back',
+          'hips-pelvis',
+          'knees-thighs',
+          'ankles-gait'
+        ];
+    }
+
+    // -------------------------------------------------------------------------
+    // Pillar 2: Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // -------------------------------------------------------------------------
+    function isValidLead(data) {
+      return data.keys().hasAll([
+          'clientUid',
+          'visitorSessionId',
+          'pathType',
+          'primaryArea',
+          'areas',
+          'format',
+          'clientName',
+          'contactValue',
+          'location',
+          'painType',
+          'painTrigger',
+          'painDuration',
+          'clientNote',
+          'recommendationSummary',
+          'status',
+          'adminNotes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'clientUid',
+          'visitorSessionId',
+          'pathType',
+          'primaryArea',
+          'areas',
+          'format',
+          'clientName',
+          'contactValue',
+          'location',
+          'painType',
+          'painTrigger',
+          'painDuration',
+          'clientNote',
+          'recommendationSummary',
+          'status',
+          'adminNotes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.clientUid is string &&
+        data.clientUid.size() >= 5 &&
+        data.clientUid.size() <= 128 &&
+        data.clientUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.visitorSessionId is string &&
+        data.visitorSessionId.size() >= 6 &&
+        data.visitorSessionId.size() <= 64 &&
+        data.visitorSessionId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.pathType is string &&
+        data.pathType.size() >= 6 &&
+        data.pathType.size() <= 16 &&
+        data.pathType in ['direct', 'guided'] &&
+        isValidBodyArea(data.primaryArea) &&
+        data.areas is list &&
+        data.areas.size() >= 1 &&
+        data.areas.size() <= 8 &&
+        data.areas[0] is string &&
+        data.areas[0].size() >= 8 &&
+        data.areas[0].size() <= 32 &&
+        data.areas.hasOnly([
+          'neck-jaw',
+          'uneven-shoulders',
+          'upper-back',
+          'breath-ribcage',
+          'lower-back',
+          'hips-pelvis',
+          'knees-thighs',
+          'ankles-gait'
+        ]) &&
+        data.format is string &&
+        data.format.size() >= 6 &&
+        data.format.size() <= 16 &&
+        data.format in ['online', 'in-person', 'unsure', 'partnership'] &&
+        data.clientName is string &&
+        data.clientName.size() >= 1 &&
+        data.clientName.size() <= 100 &&
+        data.contactValue is string &&
+        data.contactValue.size() >= 3 &&
+        data.contactValue.size() <= 160 &&
+        data.location is string &&
+        data.location.size() <= 120 &&
+        data.painType is string &&
+        data.painType.size() >= 9 &&
+        data.painType.size() <= 24 &&
+        data.painType in [
+          'unspecified',
+          'stiffness',
+          'aching_load',
+          'asymmetry_pull',
+          'restricted_motion',
+          'sharp_acute'
+        ] &&
+        data.painTrigger is string &&
+        data.painTrigger.size() >= 9 &&
+        data.painTrigger.size() <= 24 &&
+        data.painTrigger in [
+          'unspecified',
+          'desk_work',
+          'standing_walking',
+          'morning_stiffness',
+          'sport_training',
+          'old_injury'
+        ] &&
+        data.painDuration is string &&
+        data.painDuration.size() >= 4 &&
+        data.painDuration.size() <= 20 &&
+        data.painDuration in ['unspecified', 'days', 'weeks', 'months_years'] &&
+        data.clientNote is string &&
+        data.clientNote.size() <= 1500 &&
+        data.recommendationSummary is string &&
+        data.recommendationSummary.size() <= 1800 &&
+        data.status is string &&
+        data.status.size() >= 3 &&
+        data.status.size() <= 16 &&
+        data.status in ['new', 'in_review', 'replied', 'scheduled', 'archived'] &&
+        data.adminNotes is string &&
+        data.adminNotes.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLeadMessage(data) {
+      return data.keys().hasAll([
+          'leadId',
+          'senderUid',
+          'senderRole',
+          'senderName',
+          'body',
+          'deliveryChannel',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'leadId',
+          'senderUid',
+          'senderRole',
+          'senderName',
+          'body',
+          'deliveryChannel',
+          'createdAt'
+        ]) &&
+        data.leadId is string &&
+        data.leadId.size() >= 4 &&
+        data.leadId.size() <= 128 &&
+        data.leadId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.senderUid is string &&
+        data.senderUid.size() >= 4 &&
+        data.senderUid.size() <= 128 &&
+        data.senderUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.senderRole is string &&
+        data.senderRole.size() >= 5 &&
+        data.senderRole.size() <= 10 &&
+        data.senderRole in ['admin', 'client'] &&
+        data.senderName is string &&
+        data.senderName.size() >= 1 &&
+        data.senderName.size() <= 100 &&
+        data.body is string &&
+        data.body.size() >= 1 &&
+        data.body.size() <= 2000 &&
+        data.deliveryChannel is string &&
+        data.deliveryChannel.size() >= 6 &&
+        data.deliveryChannel.size() <= 16 &&
+        data.deliveryChannel in ['portal', 'email_logged'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidVisitEvent(data) {
+      return data.keys().hasAll([
+          'sessionId',
+          'visitorType',
+          'visitorUid',
+          'eventType',
+          'focusArea',
+          'deviceType',
+          'referrerHost',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'sessionId',
+          'visitorType',
+          'visitorUid',
+          'eventType',
+          'focusArea',
+          'deviceType',
+          'referrerHost',
+          'createdAt'
+        ]) &&
+        data.sessionId is string &&
+        data.sessionId.size() >= 6 &&
+        data.sessionId.size() <= 64 &&
+        data.sessionId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.visitorType is string &&
+        data.visitorType.size() >= 5 &&
+        data.visitorType.size() <= 10 &&
+        data.visitorType in ['guest', 'client'] &&
+        data.visitorUid is string &&
+        data.visitorUid.size() >= 5 &&
+        data.visitorUid.size() <= 128 &&
+        data.visitorUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.eventType is string &&
+        data.eventType.size() >= 10 &&
+        data.eventType.size() <= 30 &&
+        data.eventType in [
+          'page_visit',
+          'recommendations_generated',
+          'condition_inspected',
+          'client_registered'
+        ] &&
+        data.focusArea is string &&
+        data.focusArea.size() >= 4 &&
+        data.focusArea.size() <= 32 &&
+        data.focusArea in [
+          'none',
+          'neck-jaw',
+          'uneven-shoulders',
+          'upper-back',
+          'breath-ribcage',
+          'lower-back',
+          'hips-pelvis',
+          'knees-thighs',
+          'ankles-gait'
+        ] &&
+        data.deviceType is string &&
+        data.deviceType.size() >= 6 &&
+        data.deviceType.size() <= 10 &&
+        data.deviceType in ['desktop', 'mobile', 'tablet'] &&
+        data.referrerHost is string &&
+        data.referrerHost.size() >= 1 &&
+        data.referrerHost.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidClientProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'primaryConcern',
+          'goalNote',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'primaryConcern',
+          'goalNote',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string &&
+        data.uid.size() >= 4 &&
+        data.uid.size() <= 128 &&
+        data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 100 &&
+        data.primaryConcern is string &&
+        data.primaryConcern.size() >= 4 &&
+        data.primaryConcern.size() <= 64 &&
+        data.goalNote is string &&
+        data.goalNote.size() <= 400 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPostureProgressEntry(data) {
+      return data.keys().hasAll([
+          'clientUid',
+          'authorRole',
+          'authorName',
+          'alignmentScore',
+          'headOffsetMm',
+          'shoulderTiltDeg',
+          'pelvicTiltDeg',
+          'painLevel',
+          'phase',
+          'summary',
+          'exercises',
+          'completedExercisesCount',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'clientUid',
+          'authorRole',
+          'authorName',
+          'alignmentScore',
+          'headOffsetMm',
+          'shoulderTiltDeg',
+          'pelvicTiltDeg',
+          'painLevel',
+          'phase',
+          'summary',
+          'exercises',
+          'completedExercisesCount',
+          'createdAt'
+        ]) &&
+        data.clientUid is string &&
+        data.clientUid.size() >= 4 &&
+        data.clientUid.size() <= 128 &&
+        data.clientUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.authorRole is string &&
+        data.authorRole.size() >= 5 &&
+        data.authorRole.size() <= 10 &&
+        data.authorRole in ['admin', 'client'] &&
+        data.authorName is string &&
+        data.authorName.size() >= 1 &&
+        data.authorName.size() <= 100 &&
+        data.alignmentScore is number &&
+        data.alignmentScore >= 0 &&
+        data.alignmentScore <= 100 &&
+        data.headOffsetMm is number &&
+        data.headOffsetMm >= 0 &&
+        data.headOffsetMm <= 80 &&
+        data.shoulderTiltDeg is number &&
+        data.shoulderTiltDeg >= 0 &&
+        data.shoulderTiltDeg <= 25 &&
+        data.pelvicTiltDeg is number &&
+        data.pelvicTiltDeg >= 0 &&
+        data.pelvicTiltDeg <= 35 &&
+        data.painLevel is number &&
+        data.painLevel >= 0 &&
+        data.painLevel <= 10 &&
+        data.phase is string &&
+        data.phase.size() >= 10 &&
+        data.phase.size() <= 20 &&
+        data.phase in [
+          'assessment',
+          'decompression',
+          'joint_stacking',
+          'maintenance'
+        ] &&
+        data.summary is string &&
+        data.summary.size() >= 1 &&
+        data.summary.size() <= 1200 &&
+        data.exercises is list &&
+        data.exercises.size() <= 6 &&
+        (data.exercises.size() == 0 || (data.exercises[0] is string && data.exercises[0].size() <= 220)) &&
+        data.completedExercisesCount is number &&
+        data.completedExercisesCount >= 0 &&
+        data.completedExercisesCount <= 10 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'role',
+          'addedByUid',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'role',
+          'addedByUid',
+          'createdAt'
+        ]) &&
+        data.uid is string &&
+        data.uid.size() >= 4 &&
+        data.uid.size() <= 128 &&
+        data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        data.role is string &&
+        data.role.size() == 5 &&
+        data.role == 'admin' &&
+        data.addedByUid is string &&
+        data.addedByUid.size() >= 4 &&
+        data.addedByUid.size() <= 128 &&
+        data.addedByUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdAt is timestamp;
+    }
+
+    function isLeadOwnerDoc(data) {
+      return isVerifiedUser() &&
+        data.clientUid != 'guest' &&
+        data.clientUid == request.auth.uid;
+    }
+
+    function isLeadParentOwner(leadId) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/leads/$(leadId)) &&
+        get(/databases/$(database)/documents/leads/$(leadId)).data.clientUid != 'guest' &&
+        get(/databases/$(database)/documents/leads/$(leadId)).data.clientUid == request.auth.uid;
+    }
+
+    function isClientParentOwner(userId) {
+      return isVerifiedUser() &&
+        request.auth.uid == userId &&
+        exists(/databases/$(database)/documents/client_profiles/$(userId)) &&
+        get(/databases/$(database)/documents/client_profiles/$(userId)).data.uid == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 1: /leads/{leadId}
+    // -------------------------------------------------------------------------
+    match /leads/{leadId} {
+      allow get: if isValidId(leadId) && (isAdmin() || isLeadOwnerDoc(existing()));
+
+      allow list: if isAdmin() || isLeadOwnerDoc(existing());
+
+      allow create: if isValidId(leadId) &&
+        isValidLead(incoming()) &&
+        incoming().status == 'new' &&
+        incoming().adminNotes == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth == null && incoming().clientUid == 'guest') ||
+          (isVerifiedUser() && incoming().clientUid != 'guest' && incoming().clientUid == request.auth.uid)
+        );
+
+      allow update: if isValidId(leadId) &&
+        isVerifiedUser() &&
+        isValidLead(incoming()) &&
+        incoming().clientUid == existing().clientUid &&
+        incoming().visitorSessionId == existing().visitorSessionId &&
+        incoming().pathType == existing().pathType &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1 (Tier 1 Admin): Manage CRM status & internal clinical notes
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNotes', 'updatedAt'])) ||
+          // Action 2 (Tier 2 Verified Lead Owner): Update own contact details or note while non-archived
+          (existing().status != 'archived' &&
+            isLeadOwnerDoc(existing()) &&
+            incoming().status == existing().status &&
+            incoming().adminNotes == existing().adminNotes &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['clientNote', 'contactValue', 'location', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(leadId) && isAdmin();
+
+      // -----------------------------------------------------------------------
+      // Subcollection 1A (Pillar 1 Master Gate): /leads/{leadId}/messages/{messageId}
+      // -----------------------------------------------------------------------
+      match /messages/{messageId} {
+        allow get: if isValidId(leadId) &&
+          isValidId(messageId) &&
+          isVerifiedUser() &&
+          (isAdmin() || isLeadParentOwner(leadId));
+
+        allow list: if isVerifiedUser() &&
+          (isAdmin() || isLeadParentOwner(leadId));
+
+        allow create: if isValidId(leadId) &&
+          isValidId(messageId) &&
+          isVerifiedUser() &&
+          isValidLeadMessage(incoming()) &&
+          incoming().leadId == leadId &&
+          incoming().senderUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/leads/$(leadId)) &&
+          (
+            (incoming().senderRole == 'admin' && isAdmin()) ||
+            (incoming().senderRole == 'client' &&
+              incoming().deliveryChannel == 'portal' &&
+              get(/databases/$(database)/documents/leads/$(leadId)).data.status != 'archived' &&
+              get(/databases/$(database)/documents/leads/$(leadId)).data.clientUid != 'guest' &&
+              get(/databases/$(database)/documents/leads/$(leadId)).data.clientUid == request.auth.uid)
+          );
+
+        allow update: if false;
+
+        allow delete: if isValidId(leadId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 2: /visits/{visitId} (Append-only visitor & funnel statistics)
+    // -------------------------------------------------------------------------
+    match /visits/{visitId} {
+      allow get: if isValidId(visitId) && isAdmin();
+
+      allow list: if isAdmin();
+
+      allow create: if isValidId(visitId) &&
+        isValidVisitEvent(incoming()) &&
+        incoming().createdAt == request.time &&
+        (
+          (request.auth == null && incoming().visitorType == 'guest' && incoming().visitorUid == 'guest') ||
+          (isVerifiedUser() && incoming().visitorType == 'client' && incoming().visitorUid != 'guest' && incoming().visitorUid == request.auth.uid)
+        );
+
+      allow update: if false;
+
+      allow delete: if isValidId(visitId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 3: /client_profiles/{userId} (PII Isolated Client Cabinet)
+    // -------------------------------------------------------------------------
+    match /client_profiles/{userId} {
+      allow get: if isValidId(userId) &&
+        isVerifiedUser() &&
+        (request.auth.uid == userId || isAdmin());
+
+      allow list: if isAdmin() || (isVerifiedUser() && existing().uid == request.auth.uid);
+
+      allow create: if isValidId(userId) &&
+        isVerifiedUser() &&
+        request.auth.uid == userId &&
+        isValidClientProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) &&
+        isVerifiedUser() &&
+        isValidClientProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == userId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'primaryConcern', 'goalNote', 'updatedAt'])) ||
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['primaryConcern', 'goalNote', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(userId) &&
+        isVerifiedUser() &&
+        (request.auth.uid == userId || isAdmin());
+
+      // -----------------------------------------------------------------------
+      // Subcollection 3A (Pillar 1 Master Gate): /client_profiles/{userId}/progress/{progressId}
+      // -----------------------------------------------------------------------
+      match /progress/{progressId} {
+        allow get: if isValidId(userId) &&
+          isValidId(progressId) &&
+          isVerifiedUser() &&
+          (isAdmin() || isClientParentOwner(userId));
+
+        allow list: if isVerifiedUser() &&
+          (isAdmin() || isClientParentOwner(userId));
+
+        allow create: if isValidId(userId) &&
+          isValidId(progressId) &&
+          isVerifiedUser() &&
+          isValidPostureProgressEntry(incoming()) &&
+          incoming().clientUid == userId &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/client_profiles/$(userId)) &&
+          (
+            (incoming().authorRole == 'admin' && isAdmin()) ||
+            (incoming().authorRole == 'client' && isClientParentOwner(userId))
+          );
+
+        allow update: if false;
+
+        allow delete: if isValidId(userId) &&
+          isValidId(progressId) &&
+          isVerifiedUser() &&
+          (request.auth.uid == userId || isAdmin());
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 4: /admins/{adminUid} (Delegated RBAC administrator registry)
+    // -------------------------------------------------------------------------
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) &&
+        isVerifiedUser() &&
+        (request.auth.uid == adminUid || isAdmin());
+
+      allow list: if isAdmin();
+
+      allow create: if isValidId(adminUid) &&
+        isVerifiedUser() &&
+        isValidAdminProfile(incoming()) &&
+        incoming().uid == adminUid &&
+        incoming().addedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+
+      allow update: if false;
+
+      allow delete: if isValidId(adminUid) && isAdmin();
+    }
+  }
+}
